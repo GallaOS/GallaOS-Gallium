@@ -165,7 +165,11 @@ static const char *volfile = "/mnt/ROMS/galla/volume", *mapfile = "/mnt/ROMS/gal
 static const char *shaderfile = "/mnt/ROMS/galla/shader", *shaderdirs = "/usr/share/galla/shaders:/mnt/ROMS/galla/shaders";
 static char coreid[96], rombase[256], srampath[512];
 static volatile sig_atomic_t quit;
-static int hw_requested;                          /* core asked for a GL context: it needs RetroArch */
+static int hw_requested;                          /* core asked for a GL context we cannot give (desktop GL, GLES > 3.1): RetroArch's job */
+static struct retro_hw_render_callback hw;        /* a GL ES 2/3 context request we accepted */
+static int hw_ok, hw_live, hw_flip;               /* accepted / context_reset called / FBO is bottom-left origin */
+static unsigned hw_major = 2, hw_minor;
+static GLuint hw_fbo, hw_rb;
 static int verbose, avenable = 3;                    /* avenable: bit0 video, bit1 audio (cleared video bit = frameskip) */
 
 /* ------------------------------------------------------------------ the core */
@@ -370,6 +374,10 @@ GLFN(GenTextures); GLFN(DeleteTextures); GLFN(BindTexture); GLFN(TexImage2D); GL
 GLFN(ActiveTexture); GLFN(PixelStorei); GLFN(Viewport); GLFN(Clear); GLFN(ClearColor); GLFN(Enable); GLFN(Disable);
 GLFN(BlendFunc); GLFN(EnableVertexAttribArray); GLFN(DisableVertexAttribArray); GLFN(VertexAttribPointer);
 GLFN(VertexAttrib4f); GLFN(DrawArrays); GLFN(GetString); GLFN(ReadPixels);
+GLFN(GenFramebuffers); GLFN(BindFramebuffer); GLFN(FramebufferTexture2D); GLFN(CheckFramebufferStatus); GLFN(DeleteFramebuffers);
+GLFN(GenRenderbuffers); GLFN(BindRenderbuffer); GLFN(RenderbufferStorage); GLFN(FramebufferRenderbuffer); GLFN(DeleteRenderbuffers);
+GLFN(BindBuffer); GLFN(ColorMask);
+static void (*gBindVertexArray)(GLuint);              /* ES 3.0+ only: optional */
 
 static int gl_load(void)
 {
@@ -381,6 +389,10 @@ static int gl_load(void)
 	GLL(TexSubImage2D) GLL(TexParameteri) GLL(ActiveTexture) GLL(PixelStorei) GLL(Viewport) GLL(Clear) GLL(ClearColor)
 	GLL(Enable) GLL(Disable) GLL(BlendFunc) GLL(EnableVertexAttribArray) GLL(DisableVertexAttribArray)
 	GLL(VertexAttribPointer) GLL(VertexAttrib4f) GLL(DrawArrays) GLL(GetString) GLL(ReadPixels)
+	GLL(GenFramebuffers) GLL(BindFramebuffer) GLL(FramebufferTexture2D) GLL(CheckFramebufferStatus) GLL(DeleteFramebuffers)
+	GLL(GenRenderbuffers) GLL(BindRenderbuffer) GLL(RenderbufferStorage) GLL(FramebufferRenderbuffer) GLL(DeleteRenderbuffers)
+	GLL(BindBuffer) GLL(ColorMask)
+	gBindVertexArray = hw_major >= 3 ? (void (*)(GLuint))SDL_GL_GetProcAddress("glBindVertexArray") : NULL;
 	return 1;
 }
 
@@ -549,8 +561,8 @@ static int gl_open(int windowed)                      /* a window with a GL ES 2
 	static const char *const fa[] = { "P", "C", NULL };
 	GLuint vs, fs;
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, (int)hw_major);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, (int)hw_minor);
 	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
 	SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 	win = windowed ? SDL_CreateWindow("Gallium", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL)
@@ -586,6 +598,51 @@ static void gl_close(void)
 	if (flat_prog) gDeleteProgram(flat_prog);
 	if (gltex) gDeleteTextures(1, &gltex);
 	SDL_GL_DeleteContext(glctx); glctx = NULL;
+}
+
+#ifndef GL_DEPTH24_STENCIL8
+#define GL_DEPTH24_STENCIL8 0x88F0
+#endif
+static uintptr_t hw_get_fb(void) { return hw_fbo; }
+static retro_proc_address_t hw_get_proc(const char *sym) { return (retro_proc_address_t)SDL_GL_GetProcAddress(sym); }
+
+/* The core renders into an FBO whose colour texture is gltex, so the normal draw path (shaders, menu, HUD) shows it. */
+static int hw_setup(const struct retro_game_geometry *g)
+{
+	GLenum st;
+	tex_w = (int)(g->max_width ? g->max_width : g->base_width); tex_h = (int)(g->max_height ? g->max_height : g->base_height);
+	if (tex_w < 16 || tex_h < 16 || tex_w > 8192 || tex_h > 8192) return 0;
+	gGenTextures(1, &gltex); gBindTexture(GL_TEXTURE_2D, gltex);
+	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	gTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tex_w, tex_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	gl_filter();
+	gGenFramebuffers(1, &hw_fbo); gBindFramebuffer(GL_FRAMEBUFFER, hw_fbo);
+	gFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gltex, 0);
+	if (hw.depth || hw.stencil) {
+		gGenRenderbuffers(1, &hw_rb); gBindRenderbuffer(GL_RENDERBUFFER, hw_rb);
+		gRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, tex_w, tex_h);
+		gFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, hw_rb);
+		gFramebufferRenderbuffer(GL_FRAMEBUFFER, 0x8D20 /* GL_STENCIL_ATTACHMENT */, GL_RENDERBUFFER, hw_rb);
+	}
+	st = gCheckFramebufferStatus(GL_FRAMEBUFFER);
+	if (st != GL_FRAMEBUFFER_COMPLETE) { fprintf(stderr, "gallium: hardware FBO incomplete (0x%x)\n", st); return 0; }
+	gClearColor(0.f, 0.f, 0.f, 1.f); gClear(GL_COLOR_BUFFER_BIT);
+	hw_flip = hw.bottom_left_origin;
+	if (hw.context_reset) hw.context_reset();
+	hw_live = 1;
+	return 1;
+}
+
+static void hw_sanitize(void)                         /* the core left its own GL state behind: put back what our draw needs */
+{
+	gBindFramebuffer(GL_FRAMEBUFFER, 0);
+	gBindBuffer(GL_ARRAY_BUFFER, 0); gBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	if (gBindVertexArray) gBindVertexArray(0);
+	for (GLuint i = 0; i < 16; i++) gDisableVertexAttribArray(i);
+	gDisable(GL_SCISSOR_TEST); gDisable(GL_DEPTH_TEST); gDisable(GL_STENCIL_TEST); gDisable(GL_CULL_FACE);
+	gColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	gPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 }
 
 static void out_size(int *w, int *h) { if (use_gl) SDL_GL_GetDrawableSize(win, w, h); else SDL_GetRendererOutputSize(ren, w, h); }
@@ -705,7 +762,9 @@ static void gl_draw_game(void)
 	static const float mvp[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	const GLProg *g = &sh[shader].gp;
 	float u1 = (float)fw / tex_w, v1 = (float)fh / tex_h;
-	float va[16] = { -1, 1, 0, 0,   1, 1, u1, 0,   -1, -1, 0, v1,   1, -1, u1, v1 };
+	float vt = hw_flip ? v1 : 0.f, vb = hw_flip ? 0.f : v1;     /* a bottom-left-origin FBO holds the picture upside down for us */
+	float va[16] = { -1, 1, 0, vt,   1, 1, u1, vt,   -1, -1, 0, vb,   1, -1, u1, vb };
+	if (hw_ok) hw_sanitize();
 	out_size(&gl_ow, &gl_oh);
 	layout();
 	gViewport(0, 0, gl_ow, gl_oh);
@@ -778,6 +837,11 @@ static void present(void)
 
 static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 {
+	if (hw_ok && data == RETRO_HW_FRAME_BUFFER_VALID) {   /* hardware core: the frame is already in our FBO */
+		if (w && h) { gl_frames++; fw = w; fh = h; }
+		present(); return;
+	}
+	if (hw_ok && !data) { present(); return; }
 	if (data && w && h) {
 		if (use_gl) { gl_frame(data, w, h, pitch); gl_frames++; fw = w; fh = h; }
 		else {
@@ -1002,6 +1066,8 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
 }
 
 /* ------------------------------------------------------------------ environment */
+static uintptr_t hw_get_fb(void);
+static retro_proc_address_t hw_get_proc(const char *sym);
 static void core_log(enum retro_log_level lvl, const char *fmt, ...)
 {
 	va_list ap;
@@ -1055,7 +1121,21 @@ static bool env_cb(unsigned cmd, void *data)
 		const struct retro_system_av_info *i = data;
 		geom = i->geometry; timing = i->timing; timing_dirty = 1;
 		return true; }
-	case RETRO_ENVIRONMENT_SET_HW_RENDER: hw_requested = 1; return false;   /* no GL context here: such cores fall back to RetroArch */
+	case RETRO_ENVIRONMENT_SET_HW_RENDER: {
+		struct retro_hw_render_callback *h = data;
+		unsigned mj, mn = 0;
+		if (hw_ok) return false;
+		switch (h->context_type) {                    /* GL ES 2.0 up to 3.1 (Mali-G52 / Panfrost); a core retries lower versions on false */
+		case RETRO_HW_CONTEXT_OPENGLES2: mj = 2; break;
+		case RETRO_HW_CONTEXT_OPENGLES3: mj = 3; break;
+		case RETRO_HW_CONTEXT_OPENGLES_VERSION: mj = h->version_major; mn = h->version_minor; break;
+		default: hw_requested = 1; return false;      /* desktop GL, Vulkan, D3D */
+		}
+		if (mj < 2 || mj > 3 || (mj == 3 && mn > 1) || (getenv("GALLIUM_GL") && !strcmp(getenv("GALLIUM_GL"), "0"))) { hw_requested = 1; return false; }
+		h->get_current_framebuffer = hw_get_fb; h->get_proc_address = hw_get_proc;
+		hw = *h; hw_major = mj; hw_minor = mn; hw_ok = 1;
+		return true; }
+	case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(unsigned *)data = RETRO_HW_CONTEXT_OPENGLES3; return true;   /* no GL context here: such cores fall back to RetroArch */
 	case RETRO_ENVIRONMENT_SHUTDOWN: quit = 1; return true;
 	case RETRO_ENVIRONMENT_SET_ROTATION:
 	case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
@@ -1505,7 +1585,7 @@ int main(int argc, char **argv)
 		gi.data = rom; gi.size = sz;
 	}
 	if (!c_load_game(&gi)) { fprintf(stderr, "gallium: %s did not load the content\n", coreid); rc = RC_CANT; goto out; }
-	if (hw_requested) {                               /* e.g. Dolphin: it asked for GL, was refused and would run its software renderer (~8 fps) */
+	if (hw_requested && !hw_ok) {                     /* it wants a GL we cannot give (desktop GL, GLES > 3.1): RetroArch's job */
 		fprintf(stderr, "gallium: %s needs a hardware GL context, handing over to RetroArch\n", coreid);
 		c_unload_game(); rc = RC_CANT; goto out;
 	}
@@ -1523,6 +1603,10 @@ int main(int argc, char **argv)
 	 * to SDL automatically when the device has no usable GL ES 2 implementation. */
 	if (!(getenv("GALLIUM_GL") && !strcmp(getenv("GALLIUM_GL"), "0")))
 		use_gl = gl_open(getenv("GALLIUM_WINDOW") != NULL);
+	if (hw_ok && (!use_gl || !hw_setup(&geom))) {      /* no GL ES context of the requested version here */
+		fprintf(stderr, "gallium: %s needs GL ES %u.%u and it is not available, handing over\n", coreid, hw_major, hw_minor);
+		rc = RC_CANT; goto unload;
+	}
 	if (use_gl) {
 		if (shader >= SH_BUILTIN && !gl_build(shader)) shader = 0;       /* the chosen shader does not compile: run without */
 		SDL_ShowCursor(SDL_DISABLE);
@@ -1543,7 +1627,7 @@ int main(int argc, char **argv)
 	open_pads();
 	sram_load();
 	fprintf(stderr, "gallium: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s), video: %s, shader: %s\n", coreid, geom.base_width, geom.base_height,
-		av.timing.fps, arate, nev, use_gl ? "GL ES 2" : "SDL renderer", sh[shader].disp);
+		av.timing.fps, arate, nev, use_gl ? (hw_ok ? "GL ES (hardware core)" : "GL ES 2") : "SDL renderer", sh[shader].disp);
 
 	setpriority(PRIO_PROCESS, 0, -8);                 /* best effort (needs root); the core is the only thing that matters */
 	freq = SDL_GetPerformanceFrequency();
@@ -1590,6 +1674,7 @@ int main(int argc, char **argv)
 	sram_save(1);
 	fprintf(stderr, "gallium: %ld frames\n", frame);
 unload:
+	if (hw_live && hw.context_destroy) hw.context_destroy();
 	c_unload_game();
 out:
 	c_deinit();
