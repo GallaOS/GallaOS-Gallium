@@ -15,7 +15,7 @@ audio, evdev for input.
 | Core options | `ROMS:/galla/core-options/<core>.cfg` (`key = "value"`), the file Xenon's Emulators settings write |
 | Quit | **Menu + Select**, SIGTERM, or the core's shutdown request |
 
-Not in Gallium: menus, shaders, overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
+Not in Gallium: shaders, overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
 and zipped content for cores that want a plain file, make it exit with status **3**; `galla-session` then starts the same
 game in RetroArch, so leaving Gallium selected is safe.
 
