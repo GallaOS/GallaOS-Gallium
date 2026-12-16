@@ -1,7 +1,7 @@
 /*
- * relish - Relish Loader: a small libretro core loader for GallaOS.
+ * gallium - Gallium Loader: a small libretro core loader for GallaOS.
  *
- *   relish <core_libretro.so> <content file>
+ *   gallium <core_libretro.so> <content file>
  *
  * Loads the core, runs it with SDL2 video/audio and evdev input (the button map is ROMS:/galla/inputmap, the same
  * file Mustard and RetroArch use), and gives it its saves (SRAM) and options (ROMS:/galla/core-options/<core>.cfg).
@@ -10,9 +10,9 @@
  * Exit status: 0 = ended normally, 1 = error, 3 = this core/content cannot run here (hardware-rendered core, zipped
  * content for a core that wants a file, ...). galla-session starts RetroArch instead when it sees 3.
  *
- * Environment (all optional): RELISH_SYSTEM_DIR, RELISH_SAVE_DIR, RELISH_OPTIONS_DIR, RELISH_VOLUME_FILE,
- * RELISH_INPUTMAP, RELISH_WINDOW=1 (a window instead of fullscreen), RELISH_FRAMES=<n> (quit after n frames),
- * RELISH_VERBOSE=1 (log the core's INFO/DEBUG lines too).
+ * Environment (all optional): GALLIUM_SYSTEM_DIR, GALLIUM_SAVE_DIR, GALLIUM_OPTIONS_DIR, GALLIUM_VOLUME_FILE,
+ * GALLIUM_INPUTMAP, GALLIUM_WINDOW=1 (a window instead of fullscreen), GALLIUM_FRAMES=<n> (quit after n frames),
+ * GALLIUM_VERBOSE=1 (log the core's INFO/DEBUG lines too).
  */
 #define _GNU_SOURCE
 #include <SDL2/SDL.h>
@@ -31,7 +31,7 @@
 #include <unistd.h>
 #include "libretro.h"
 
-/* the launcher's 5x9 pixel font (from GallaOS mustard-ui), embedded so Relish stays one C file; ASCII 32..126 only */
+/* the launcher's 5x9 pixel font (from GallaOS mustard-ui), embedded so Gallium stays one C file; ASCII 32..126 only */
 #define PXF_W 5
 #define PXF_H 9
 #define PXF_ADV 6
@@ -162,8 +162,8 @@ FN(load_game); FN(unload_game); FN(reset); FN(get_memory_data); FN(get_memory_si
 
 static int load_core(const char *path)
 {
-	if (!(core = dlopen(path, RTLD_NOW | RTLD_LOCAL))) { fprintf(stderr, "relish: %s\n", dlerror()); return 0; }
-#define L(n) if (!(c_##n = dlsym(core, "retro_" #n))) { fprintf(stderr, "relish: core has no retro_" #n "\n"); return 0; }
+	if (!(core = dlopen(path, RTLD_NOW | RTLD_LOCAL))) { fprintf(stderr, "gallium: %s\n", dlerror()); return 0; }
+#define L(n) if (!(c_##n = dlsym(core, "retro_" #n))) { fprintf(stderr, "gallium: core has no retro_" #n "\n"); return 0; }
 	L(init) L(deinit) L(run) L(api_version) L(get_system_info) L(get_system_av_info) L(set_environment)
 	L(set_video_refresh) L(set_audio_sample) L(set_audio_sample_batch) L(set_input_poll) L(set_input_state)
 	L(load_game) L(unload_game) L(reset) L(get_memory_data) L(get_memory_size)
@@ -297,7 +297,7 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 			tex_h = (int)(h > geom.max_height ? h : geom.max_height);
 			tex_fmt = sdl_fmt(); layout_dirty = 1;
 			tex = SDL_CreateTexture(ren, tex_fmt, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
-			if (!tex) { fprintf(stderr, "relish: texture: %s\n", SDL_GetError()); quit = 1; return; }
+			if (!tex) { fprintf(stderr, "gallium: texture: %s\n", SDL_GetError()); quit = 1; return; }
 			apply_scale();
 		}
 		SDL_Rect r = { 0, 0, (int)w, (int)h };
@@ -759,12 +759,12 @@ int main(int argc, char **argv)
 	Uint64 freq, next = 0;
 	int rc = 0;
 
-	if (argc < 3) { fprintf(stderr, "usage: relish <core_libretro.so> <content>\n"); return RC_FAIL; }
+	if (argc < 3) { fprintf(stderr, "usage: gallium <core_libretro.so> <content>\n"); return RC_FAIL; }
 	cpath = argv[1]; rpath = argv[2];
-	env_dir(&sysdir, "RELISH_SYSTEM_DIR"); env_dir(&savedir, "RELISH_SAVE_DIR"); env_dir(&optdir, "RELISH_OPTIONS_DIR");
-	env_dir(&themefile, "RELISH_COLORSCHEME"); env_dir(&volfile, "RELISH_VOLUME_FILE"); env_dir(&mapfile, "RELISH_INPUTMAP");
-	verbose = getenv("RELISH_VERBOSE") != NULL;
-	if ((fr = getenv("RELISH_FRAMES"))) maxframes = atol(fr);
+	env_dir(&sysdir, "GALLIUM_SYSTEM_DIR"); env_dir(&savedir, "GALLIUM_SAVE_DIR"); env_dir(&optdir, "GALLIUM_OPTIONS_DIR");
+	env_dir(&themefile, "GALLIUM_COLORSCHEME"); env_dir(&volfile, "GALLIUM_VOLUME_FILE"); env_dir(&mapfile, "GALLIUM_INPUTMAP");
+	verbose = getenv("GALLIUM_VERBOSE") != NULL;
+	if ((fr = getenv("GALLIUM_FRAMES"))) maxframes = atol(fr);
 
 	base = strrchr(cpath, '/'); base = base ? base + 1 : cpath;
 	snprintf(coreid, sizeof(coreid), "%s", base);
@@ -776,7 +776,7 @@ int main(int argc, char **argv)
 
 	signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
 	if (!load_core(cpath)) return RC_CANT;
-	if (c_api_version() != RETRO_API_VERSION) { fprintf(stderr, "relish: core API version %u\n", c_api_version()); return RC_CANT; }
+	if (c_api_version() != RETRO_API_VERSION) { fprintf(stderr, "gallium: core API version %u\n", c_api_version()); return RC_CANT; }
 	load_user_options(); load_inputmap(); read_volume();
 
 	c_set_environment(env_cb);
@@ -789,38 +789,38 @@ int main(int argc, char **argv)
 	if (!si.need_fullpath) {                          /* the core wants the bytes: read the file (zips are RetroArch's job) */
 		FILE *f;
 		long sz;
-		if ((dot = strrchr(rpath, '.')) && !strcasecmp(dot, ".zip")) { fprintf(stderr, "relish: zipped content, handing over\n"); rc = RC_CANT; goto out; }
-		if (!(f = fopen(rpath, "rb"))) { perror("relish: content"); rc = RC_FAIL; goto out; }
+		if ((dot = strrchr(rpath, '.')) && !strcasecmp(dot, ".zip")) { fprintf(stderr, "gallium: zipped content, handing over\n"); rc = RC_CANT; goto out; }
+		if (!(f = fopen(rpath, "rb"))) { perror("gallium: content"); rc = RC_FAIL; goto out; }
 		fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
-		if (sz <= 0 || !(rom = malloc(sz)) || fread(rom, 1, sz, f) != (size_t)sz) { fclose(f); fprintf(stderr, "relish: cannot read content\n"); rc = RC_FAIL; goto out; }
+		if (sz <= 0 || !(rom = malloc(sz)) || fread(rom, 1, sz, f) != (size_t)sz) { fclose(f); fprintf(stderr, "gallium: cannot read content\n"); rc = RC_FAIL; goto out; }
 		fclose(f);
 		gi.data = rom; gi.size = sz;
 	}
-	if (!c_load_game(&gi)) { fprintf(stderr, "relish: %s did not load the content\n", coreid); rc = RC_CANT; goto out; }
+	if (!c_load_game(&gi)) { fprintf(stderr, "gallium: %s did not load the content\n", coreid); rc = RC_CANT; goto out; }
 	memset(&av, 0, sizeof(av)); c_get_system_av_info(&av);
 	geom = av.geometry;
 	if (av.timing.fps < 10 || av.timing.fps > 240) av.timing.fps = 60;
 	arate = (int)(av.timing.sample_rate > 8000 ? av.timing.sample_rate : 44100);
 
-	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0) { fprintf(stderr, "relish: SDL_Init: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
-	if (getenv("RELISH_WINDOW")) win = SDL_CreateWindow("Relish", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_RESIZABLE);
-	else if (!(win = SDL_CreateWindow("Relish", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_OPENGL)))
-		win = SDL_CreateWindow("Relish", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);   /* no GL (software or dummy video) */
-	if (!win) { fprintf(stderr, "relish: window: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
+	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0) { fprintf(stderr, "gallium: SDL_Init: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
+	if (getenv("GALLIUM_WINDOW")) win = SDL_CreateWindow("Gallium", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_RESIZABLE);
+	else if (!(win = SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_OPENGL)))
+		win = SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);   /* no GL (software or dummy video) */
+	if (!win) { fprintf(stderr, "gallium: window: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
 	SDL_ShowCursor(SDL_DISABLE);
 	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
 	if (!(ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED)) && !(ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE))) {
-		fprintf(stderr, "relish: renderer: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload;
+		fprintf(stderr, "gallium: renderer: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload;
 	}
 	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
 		SDL_AudioSpec want, have;
 		SDL_zero(want); want.freq = arate; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 512;
 		if ((adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE))) { arate = have.freq; SDL_PauseAudioDevice(adev, 0); }
-		else fprintf(stderr, "relish: audio: %s (running silent)\n", SDL_GetError());
+		else fprintf(stderr, "gallium: audio: %s (running silent)\n", SDL_GetError());
 	}
 	open_pads();
 	sram_load();
-	fprintf(stderr, "relish: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s)\n", coreid, geom.base_width, geom.base_height, av.timing.fps, arate, nev);
+	fprintf(stderr, "gallium: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s)\n", coreid, geom.base_width, geom.base_height, av.timing.fps, arate, nev);
 
 	setpriority(PRIO_PROCESS, 0, -8);                 /* best effort (needs root); the core is the only thing that matters */
 	freq = SDL_GetPerformanceFrequency();
@@ -856,7 +856,7 @@ int main(int argc, char **argv)
 		else { avenable = 3; skips = 0; }
 	}
 	sram_save(1);
-	fprintf(stderr, "relish: %ld frames\n", frame);
+	fprintf(stderr, "gallium: %ld frames\n", frame);
 unload:
 	c_unload_game();
 out:
