@@ -66,6 +66,11 @@ if grep -q "plain SDL renderer" "$out/plain.log"; then
 	echo "skip: shader rendering (no GL ES 2 in this environment)"; echo "all checks passed"; exit 0
 fi
 grep -q "video: GL ES 2, shader: None" "$out/plain.log" || fail "GL path not used"
+
+# GL ES must also be preferred when no external shader files are installed.
+glrun builtin_only GALLIUM_SHADER=none GALLIUM_SHADER_DIRS="$out/no-shaders"
+grep -q "video: GL ES 2, shader: None" "$out/builtin_only.log" || fail "built-in GL path not used without external shaders"
+
 set -- $(px "$out/plain.ppm" 320 240); r0=$1
 [ "$r0" -ge 99 ] && [ "$r0" -le 101 ] && [ "$2" = 0 ] && [ "$3" = 0 ] || fail "pass-through pixel is '$(px "$out/plain.ppm" 320 240)', expected about '100 0 0'"
 [ "$(px "$out/plain.ppm" 5 240)" = "0 0 0" ] || fail "letterbox bar is not black"

@@ -1427,8 +1427,12 @@ int main(int argc, char **argv)
 	arate = (int)(timing.sample_rate > 8000 ? timing.sample_rate : 44100);
 
 	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0) { fprintf(stderr, "gallium: SDL_Init: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
-	/* Shader files on the card (or built in) and a GL ES 2 context: our own GL path. Anything else: the SDL renderer. */
-	if (nsh > SH_BUILTIN && !(getenv("GALLIUM_GL") && !strcmp(getenv("GALLIUM_GL"), "0")))
+	/* Prefer the hardware GL ES path even when no external shaders are installed.
+	 * The built-in pass-through shader is sufficient for normal rendering; requiring
+	 * a user shader here needlessly forced many handhelds onto SDL's slow software path.
+	 * GALLIUM_GL=0 remains an explicit compatibility switch, and gl_open() falls back
+	 * to SDL automatically when the device has no usable GL ES 2 implementation. */
+	if (!(getenv("GALLIUM_GL") && !strcmp(getenv("GALLIUM_GL"), "0")))
 		use_gl = gl_open(getenv("GALLIUM_WINDOW") != NULL);
 	if (use_gl) {
 		if (shader >= SH_BUILTIN && !gl_build(shader)) shader = 0;       /* the chosen shader does not compile: run without */

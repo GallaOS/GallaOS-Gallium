@@ -8,7 +8,7 @@ audio, evdev for input.
 
 | | |
 |---|---|
-| Video | aspect-correct, nearest-neighbour; XRGB8888, RGB565 and 0RGB1555 cores. Through OpenGL ES 2 with [shaders](#shaders), or the SDL2 renderer when there is no GL ES or no shader file |
+| Video | aspect-correct, nearest-neighbour; XRGB8888, RGB565 and 0RGB1555 cores. Through OpenGL ES 2 by default (using a built-in pass-through shader), or the SDL2 renderer when GL ES 2 is unavailable |
 | Audio | SDL2 queue on the ALSA card galla-session picks; paced by the sound card; volume from `ROMS:/galla/volume` |
 | Input | evdev pad (`galla-serialpad` first), buttons from `ROMS:/galla/inputmap`, hat d-pads, left stick; keyboard on a PC |
 | Saves | `<saves>/<content name>.srm`, read at start, written every ~10 s when changed and on exit (same file names as RetroArch) |
@@ -21,7 +21,9 @@ game in RetroArch, so leaving Gallium selected is safe.
 
 ## Performance
 
-The SDL streaming-texture path locks the texture and copies only visible row bytes, including support for cores that return padded frame pitches. It falls back to `SDL_UpdateTexture` if the renderer cannot provide a usable lock. This reduces avoidable upload overhead on embedded SDL drivers without changing core frame formats or scaling.
+Gallium now tries the OpenGL ES 2 renderer on every launch, even when no custom shader is installed. The built-in pass-through shader handles normal rendering, so supported handheld GPUs no longer get forced onto SDL's potentially software-rendered path just because the shader folder is empty. If GL ES 2 cannot be created, Gallium automatically falls back to SDL. Set `GALLIUM_GL=0` to force the compatibility SDL path.
+
+The SDL streaming-texture fallback locks the texture and copies only visible row bytes, including support for cores that return padded frame pitches. It falls back to `SDL_UpdateTexture` if the renderer cannot provide a usable lock.
 
 ## Shaders
 
