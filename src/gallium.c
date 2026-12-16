@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <math.h>
@@ -764,10 +765,13 @@ static void flip(void)                                 /* show what was drawn (a
 	else SDL_RenderPresent(ren);
 }
 
+static void draw_hud(void);
+
 static void present(void)
 {
 	if (!fw || !fh || !(use_gl ? gltex != 0 : tex != NULL)) return;
 	draw_game();
+	draw_hud();
 	flip();
 }
 
@@ -1206,6 +1210,86 @@ static void text(int x, int y, const char *str, int S, Rgb c, int bold)      /* 
 		}
 }
 
+/* Lightweight performance HUD, shared with RetroArch's ROMS:/galla/showfps switch.
+ * Optional showframecount/showstats files enable the additional lines. */
+static int hud_fps, hud_framecount, hud_stats;
+static Uint64 hud_last_tick, hud_ticks;
+static unsigned long hud_frames, hud_total_frames;
+static double hud_rate;
+
+static int hud_flag(const char *name)
+{
+	char path[256], value[24] = "";
+	FILE *f;
+	snprintf(path, sizeof(path), "/mnt/ROMS/galla/%s", name);
+	if (!(f = fopen(path, "r"))) return 0;
+	if (fgets(value, sizeof(value), f)) value[strcspn(value, "\\r\\n")] = 0;
+	fclose(f);
+	return !strcmp(value, "1") || !strcasecmp(value, "true") || !strcasecmp(value, "yes") || !strcasecmp(value, "on");
+}
+
+static int hud_config_flag(const char *key, const char *legacy)
+{
+	char line[160], *eq, *k, *v;
+	FILE *f = fopen("/mnt/ROMS/galla/overlay.conf", "r");
+	if (f) {
+		while (fgets(line, sizeof(line), f)) {
+			if (line[0] == '#' || !(eq = strchr(line, '='))) continue;
+			*eq++ = 0; k = line; v = eq;
+			while (*k == ' ' || *k == '\\t') k++;
+			while (*v == ' ' || *v == '\\t') v++;
+			k[strcspn(k, " \\t\\r\\n")] = 0;
+			v[strcspn(v, " \\t\\r\\n")] = 0;
+			if (!strcmp(k, key)) {
+				fclose(f);
+				return !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on");
+			}
+		}
+		fclose(f);
+	}
+	return legacy ? hud_flag(legacy) : 0;
+}
+
+static void hud_init(void)
+{
+	hud_fps = hud_config_flag("fps_show", "showfps");
+	hud_framecount = hud_config_flag("framecount_show", "showframecount");
+	hud_stats = hud_config_flag("statistics_show", "showstats");
+	hud_last_tick = SDL_GetPerformanceCounter();
+	hud_ticks = SDL_GetPerformanceFrequency();
+}
+
+static void draw_hud(void)
+{
+	char line[96];
+	int y = 8, rows = hud_fps + hud_framecount + hud_stats;
+	Uint64 now;
+	if (!rows) return;
+	hud_frames++;
+	hud_total_frames++;
+	now = SDL_GetPerformanceCounter();
+	if (now - hud_last_tick >= hud_ticks) {
+		hud_rate = (double)hud_frames * (double)hud_ticks / (double)(now - hud_last_tick);
+		hud_frames = 0;
+		hud_last_tick = now;
+	}
+	fillr(6, 6, 156, rows * 22 + 6, (Rgb){ 8, 0, 3 }, 165);
+	if (hud_fps) {
+		snprintf(line, sizeof(line), "FPS %.1f", hud_rate);
+		text(12, y, line, 2, (Rgb){ 255, 244, 244 }, 1);
+		y += 22;
+	}
+	if (hud_framecount) {
+		snprintf(line, sizeof(line), "FRAME %lu", hud_total_frames);
+		text(12, y, line, 2, (Rgb){ 216, 168, 172 }, 0);
+		y += 22;
+	}
+	if (hud_stats) {
+		snprintf(line, sizeof(line), "CORE %.18s", coreid);
+		text(12, y, line, 2, (Rgb){ 216, 168, 172 }, 0);
+	}
+}
+
 enum { MI_RESUME, MI_RESTART, MI_SHADER, MI_QUIT, MI_N };
 
 static void shader_next(void)                         /* the menu's Shader item: next entry that works (None always does) */
@@ -1458,6 +1542,8 @@ int main(int argc, char **argv)
 
 	setpriority(PRIO_PROCESS, 0, -8);                 /* best effort (needs root); the core is the only thing that matters */
 	freq = SDL_GetPerformanceFrequency();
+	palette();
+	hud_init();
 	while (!quit) {
 		int behind = 0;
 		if (menu_req) { menu_run(); next = 0; skips = 0; avenable = 3; continue; }

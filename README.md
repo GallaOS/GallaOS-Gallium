@@ -60,3 +60,18 @@ by the tests).
     GALLIUM_WINDOW=1 GALLIUM_SHADER_DIRS=test/shaders GALLIUM_SHADER=lcd-grid build/gallium core_libretro.so game.bin
 
 `include/libretro.h` is from [libretro-common](https://github.com/libretro/libretro-common) (MIT).
+
+
+## Performance HUD
+
+Gallium can draw a small in-game HUD without an external overlay asset. It reads
+`/mnt/ROMS/galla/overlay.conf` and supports `fps_show`, `framecount_show`, and
+`statistics_show` (`1` to enable, `0` to disable). The FPS value is refreshed once
+per second; the frame counter is the number of frames presented by Gallium; the
+statistics line identifies the active core. For backwards compatibility,
+`/mnt/ROMS/galla/showfps` containing `1` enables the FPS counter when
+`fps_show` is not set in `overlay.conf`.
+
+RetroArch additionally supports `memory_show` and `core_status_enable` through
+the same `overlay.conf` file. These OSD counters are separate from GallaOS'
+pause-menu image overlay.
