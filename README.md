@@ -15,8 +15,10 @@ audio, evdev for input.
 | Core options | `ROMS:/galla/core-options/<core>.cfg` (`key = "value"`), the file Xenon's Emulators settings write |
 | Quit | **Menu + Select**, SIGTERM, or the core's shutdown request |
 
-Not in Gallium: overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
-and zipped content for cores that want a plain file, make it exit with status **3**; `galla-session` then starts the same
+Not in Gallium: image overlays (the pause-menu picture; the HUD counters below are supported), save states, cheats, netplay,
+rewind. Hardware-rendered cores that use OpenGL ES 2.0-3.1 run in Gallium itself. Cores that need desktop OpenGL, Vulkan or
+GLES above 3.1, or a device with no usable GL ES context, and zipped content for cores that want a plain file, make it exit with
+status **3**; `galla-session` then starts the same
 game in RetroArch, so leaving Gallium selected is safe.
 
 ## Performance
@@ -44,7 +46,9 @@ stage picked by `#if defined(VERTEX)` / `#elif defined(FRAGMENT)`, GLSL ES 1.00,
   without it; the menu skips it. With no GL ES 2 context (software or dummy video), or `GALLIUM_GL=0`, Gallium uses the SDL
   renderer, where the menu offers None, Smooth and Scanlines only.
 
-Hardware-rendered cores still go to RetroArch (status 3): Gallium only shades the frames a software core hands it.
+Hardware-rendered cores that ask for OpenGL ES 2.0 to 3.1 (e.g. Dolphin) run in Gallium: the core renders into an FBO that Gallium
+shows through the same shader / menu / HUD path, on the GPU. Cores that need desktop OpenGL, Vulkan or GLES above 3.1, or a
+device without a usable GL ES context, still exit with status 3 and go to RetroArch.
 
 ## Build / test on a PC
 
@@ -64,14 +68,17 @@ by the tests).
 
 ## Performance HUD
 
-Gallium can draw a small in-game HUD without an external overlay asset. It reads
-`/mnt/ROMS/galla/overlay.conf` and supports `fps_show`, `framecount_show`, and
-`statistics_show` (`1` to enable, `0` to disable). The FPS value is refreshed once
-per second; the frame counter is the number of frames presented by Gallium; the
-statistics line identifies the active core. For backwards compatibility,
-`/mnt/ROMS/galla/showfps` containing `1` enables the FPS counter when
-`fps_show` is not set in `overlay.conf`.
+Gallium draws the same on-screen counters RetroArch gets from galla-session, from the same switches: **Settings > Show FPS**
+(`ROMS:/galla/showfps` = `1` forces the FPS row on) and `ROMS:/galla/overlay.conf` (else `/etc/galla/overlay.conf`). No overlay
+image asset is needed.
 
-RetroArch additionally supports `memory_show` and `core_status_enable` through
-the same `overlay.conf` file. These OSD counters are separate from GallaOS'
-pause-menu image overlay.
+| Key (`1`/`0`) | Row |
+|---|---|
+| `fps_show` | `FPS`, refreshed every `fps_update_interval` seconds (1-60, default 1) |
+| `framecount_show` | `FRAME`: frames presented by Gallium |
+| `memory_show` | `MEM used/total MB` from `/proc/meminfo` |
+| `statistics_show` | `CORE` name and `VIDEO` mode (GL ES version for hardware cores, GL ES 2, or SDL) |
+| `core_status_enable` | frame size and core FPS, audio rate, frames skipped to keep up |
+
+Only rows whose switch is on **and** that have data are drawn (no `MEM` row if `/proc/meminfo` is unreadable), and the panel
+sizes itself to the rows shown. Older `showframecount` / `showstats` files still work when `overlay.conf` does not set the key.
