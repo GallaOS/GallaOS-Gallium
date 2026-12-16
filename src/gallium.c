@@ -12,8 +12,8 @@
  * an OpenGL ES 2 video path. The shader named in ROMS:/galla/shader is used at start and the pause menu cycles through all
  * of them. Without a GL ES context (or without any shader file) the plain SDL renderer path is used, as before.
  *
- * Exit status: 0 = ended normally, 1 = error, 3 = this core/content cannot run here (hardware-rendered core, zipped
- * content for a core that wants a file, ...). galla-session starts RetroArch instead when it sees 3.
+ * Exit status: 0 = ended normally, 1 = error, 3 = this core/content cannot run here (a core needing desktop GL, Vulkan or GLES > 3.1,
+ * no GL ES context for a hardware core, zipped content for a core that wants a file, ...). galla-session starts RetroArch instead when it sees 3.
  *
  * Environment (all optional): GALLIUM_SYSTEM_DIR, GALLIUM_SAVE_DIR, GALLIUM_OPTIONS_DIR, GALLIUM_VOLUME_FILE,
  * GALLIUM_INPUTMAP, GALLIUM_WINDOW=1 (a window instead of fullscreen), GALLIUM_FRAMES=<n> (quit after n frames),
