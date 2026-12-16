@@ -1291,14 +1291,38 @@ static void text(int x, int y, const char *str, int S, Rgb c, int bold)      /* 
 		}
 }
 
-/* Lightweight performance HUD, shared with RetroArch's ROMS:/galla/showfps switch.
- * Optional showframecount/showstats files enable the additional lines. */
-static int hud_fps, hud_framecount, hud_stats;
+/* Performance HUD, driven by the same switches galla-session gives RetroArch: Settings > Show FPS (ROMS:/galla/showfps = 1)
+ * and ROMS:/galla/overlay.conf (else /etc/galla/overlay.conf): fps_show, framecount_show, statistics_show, memory_show,
+ * core_status_enable, fps_update_interval. A row is only drawn when its switch is on AND there is something to show. */
+static int hud_fps, hud_framecount, hud_stats, hud_mem, hud_core, hud_interval = 1;
 static Uint64 hud_last_tick, hud_ticks;
-static unsigned long hud_frames, hud_total_frames;
+static unsigned long hud_frames, hud_total_frames, hud_skipped;
 static double hud_rate;
+static long hud_used_kb, hud_total_kb;                /* system memory in use / installed; 0 = /proc/meminfo unreadable */
 
-static int hud_flag(const char *name)
+static int hud_truthy(const char *v) { return !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on"); }
+
+static int hud_conf(const char *key, char *out, size_t n)   /* 1 when overlay.conf sets key (the card's file wins over the image's, as in galla-session) */
+{
+	char line[160], *eq, *k, *v;
+	FILE *f = fopen("/mnt/ROMS/galla/overlay.conf", "r");
+	if (!f) f = fopen("/etc/galla/overlay.conf", "r");
+	if (!f) return 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (!(eq = strchr(line, '='))) continue;
+		*eq++ = 0; k = line; v = eq;
+		while (*k == ' ' || *k == '\t') k++;
+		if (*k == '#') continue;
+		while (*v == ' ' || *v == '\t') v++;
+		k[strcspn(k, " \t\r\n")] = 0;
+		v[strcspn(v, " \t\r\n")] = 0;
+		if (!strcmp(k, key)) { snprintf(out, n, "%s", v); fclose(f); return 1; }
+	}
+	fclose(f);
+	return 0;
+}
+
+static int hud_flag(const char *name)                 /* a one-line switch file in ROMS:/galla */
 {
 	char path[256], value[24] = "";
 	FILE *f;
@@ -1306,69 +1330,85 @@ static int hud_flag(const char *name)
 	if (!(f = fopen(path, "r"))) return 0;
 	if (fgets(value, sizeof(value), f)) value[strcspn(value, "\r\n")] = 0;
 	fclose(f);
-	return !strcmp(value, "1") || !strcasecmp(value, "true") || !strcasecmp(value, "yes") || !strcasecmp(value, "on");
+	return hud_truthy(value);
 }
 
 static int hud_config_flag(const char *key, const char *legacy)
 {
-	char line[160], *eq, *k, *v;
-	FILE *f = fopen("/mnt/ROMS/galla/overlay.conf", "r");
-	if (f) {
-		while (fgets(line, sizeof(line), f)) {
-			if (line[0] == '#' || !(eq = strchr(line, '='))) continue;
-			*eq++ = 0; k = line; v = eq;
-			while (*k == ' ' || *k == '\t') k++;
-			while (*v == ' ' || *v == '\t') v++;
-			k[strcspn(k, " \t\r\n")] = 0;
-			v[strcspn(v, " \t\r\n")] = 0;
-			if (!strcmp(k, key)) {
-				fclose(f);
-				return !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on");
-			}
-		}
-		fclose(f);
-	}
+	char v[24];
+	if (legacy && !strcmp(legacy, "showfps") && hud_flag("showfps")) return 1;   /* Settings > Show FPS forces the counter on */
+	if (hud_conf(key, v, sizeof(v))) return hud_truthy(v);
 	return legacy ? hud_flag(legacy) : 0;
+}
+
+static void hud_sample_mem(void)                      /* "MEM used/total": from /proc/meminfo, absent when it cannot be read */
+{
+	char line[128];
+	long total = 0, avail = -1;
+	FILE *f = fopen("/proc/meminfo", "r");
+	hud_used_kb = hud_total_kb = 0;
+	if (!f) return;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "MemTotal: %ld kB", &total) == 1) continue;
+		if (sscanf(line, "MemAvailable: %ld kB", &avail) == 1) break;
+	}
+	fclose(f);
+	if (total > 0 && avail >= 0 && avail <= total) { hud_total_kb = total; hud_used_kb = total - avail; }
 }
 
 static void hud_init(void)
 {
+	char v[24];
 	hud_fps = hud_config_flag("fps_show", "showfps");
 	hud_framecount = hud_config_flag("framecount_show", "showframecount");
 	hud_stats = hud_config_flag("statistics_show", "showstats");
+	hud_mem = hud_config_flag("memory_show", NULL);
+	hud_core = hud_config_flag("core_status_enable", NULL);
+	if (hud_conf("fps_update_interval", v, sizeof(v)) && atoi(v) >= 1 && atoi(v) <= 60) hud_interval = atoi(v);
 	hud_last_tick = SDL_GetPerformanceCounter();
 	hud_ticks = SDL_GetPerformanceFrequency();
+	if (hud_mem) hud_sample_mem();
 }
 
+#define HUD_ROWS 8
 static void draw_hud(void)
 {
-	char line[96];
-	int y = 8, rows = hud_fps + hud_framecount + hud_stats;
+	char row[HUD_ROWS][64];
+	unsigned char bold[HUD_ROWS];
+	int n = 0, w = 0, y = 8, ow, oh;
 	Uint64 now;
-	if (!rows) return;
+	if (!(hud_fps | hud_framecount | hud_stats | hud_mem | hud_core)) return;
 	hud_frames++;
 	hud_total_frames++;
 	now = SDL_GetPerformanceCounter();
-	if (now - hud_last_tick >= hud_ticks) {
+	if (now - hud_last_tick >= hud_ticks * (Uint64)hud_interval) {
 		hud_rate = (double)hud_frames * (double)hud_ticks / (double)(now - hud_last_tick);
 		hud_frames = 0;
 		hud_last_tick = now;
+		if (hud_mem) hud_sample_mem();
 	}
-	fillr(6, 6, 156, rows * 22 + 6, (Rgb){ 8, 0, 3 }, 165);
-	if (hud_fps) {
-		snprintf(line, sizeof(line), "FPS %.1f", hud_rate);
-		text(12, y, line, 2, (Rgb){ 255, 244, 244 }, 1);
-		y += 22;
-	}
-	if (hud_framecount) {
-		snprintf(line, sizeof(line), "FRAME %lu", hud_total_frames);
-		text(12, y, line, 2, (Rgb){ 216, 168, 172 }, 0);
-		y += 22;
-	}
+#define ROW(b, ...) do { if (n < HUD_ROWS) { snprintf(row[n], sizeof(row[n]), __VA_ARGS__); bold[n] = (b); n++; } } while (0)
+	if (hud_fps) ROW(1, "FPS %.1f", hud_rate);
+	if (hud_framecount) ROW(0, "FRAME %lu", hud_total_frames);
+	if (hud_mem && hud_total_kb) ROW(0, "MEM %ld/%ld MB", hud_used_kb / 1024, hud_total_kb / 1024);
 	if (hud_stats) {
-		snprintf(line, sizeof(line), "CORE %.18s", coreid);
-		text(12, y, line, 2, (Rgb){ 216, 168, 172 }, 0);
+		ROW(0, "CORE %.18s", coreid);
+		if (use_gl && hw_ok) ROW(0, "VIDEO GL ES %u.%u HW", hw_major, hw_minor);
+		else ROW(0, "VIDEO %s", use_gl ? "GL ES 2" : "SDL");
 	}
+	if (hud_core) {
+		if (fw && fh) ROW(0, "%ux%u @ %.1f", fw, fh, timing.fps);
+		ROW(0, "AUDIO %d HZ", arate);
+		ROW(0, "SKIPPED %lu", hud_skipped);
+	}
+#undef ROW
+	if (!n) return;
+	for (int i = 0; i < n; i++) { int tw = (int)strlen(row[i]) * PXF_ADV * 2; if (tw > w) w = tw; }
+	out_size(&ow, &oh);
+	if (w + 18 > ow) w = ow - 18;                         /* never wider than the screen */
+	fillr(6, 6, w + 12, n * 22 + 6, (Rgb){ 8, 0, 3 }, 165);
+	for (int i = 0; i < n; i++, y += 22)
+		text(12, y, row[i], 2, i == 0 && bold[i] ? (Rgb){ 255, 244, 244 } : (Rgb){ 216, 168, 172 }, bold[i]);
 }
 
 enum { MI_RESUME, MI_RESTART, MI_SHADER, MI_QUIT, MI_N };
@@ -1668,7 +1708,7 @@ int main(int argc, char **argv)
 				if (ms) SDL_Delay(ms);
 			} else behind = frame > 30 && now > next + step / 2;
 		}
-		if (behind && skips < 2) { avenable = 2; skips++; }   /* let the core skip rendering; never more than 2 in a row */
+		if (behind && skips < 2) { avenable = 2; skips++; hud_skipped++; }   /* let the core skip rendering; never more than 2 in a row */
 		else { avenable = 3; skips = 0; }
 	}
 	sram_save(1);
