@@ -799,6 +799,19 @@ static int arate = 44100, vol = 100, avol = 256;      /* avol: volume in 1/256th
 #define ABUF 4096
 static int16_t abuf[ABUF * 2];
 static size_t an;
+static struct retro_system_timing timing;             /* the latest the core reported */
+static int timing_dirty;                              /* changed while running: the main loop applies it */
+
+static void open_audio(void)                          /* (re)open the device at the core's sample rate */
+{
+	SDL_AudioSpec want, have;
+	if (adev) { SDL_CloseAudioDevice(adev); adev = 0; }
+	an = 0;
+	arate = (int)(timing.sample_rate > 8000 ? timing.sample_rate : 44100);
+	SDL_zero(want); want.freq = arate; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 512;
+	if ((adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE))) { arate = have.freq; SDL_PauseAudioDevice(adev, 0); }
+	else fprintf(stderr, "gallium: audio: %s (running silent)\n", SDL_GetError());
+}
 
 static void audio_flush(void)                         /* once per frame: a single locked SDL_QueueAudio instead of hundreds */
 {
@@ -864,6 +877,15 @@ static void load_inputmap(void)                       /* "name=code" lines; only
 
 static int bit(const unsigned long *a, int b) { return (a[b / (8 * sizeof(long))] >> (b % (8 * sizeof(long)))) & 1; }
 
+static void read_stick_range(int slot, int fd)       /* left stick min/max; 0/0 = that axis is absent */
+{
+	struct input_absinfo ai;
+	for (int a = 0; a < 2; a++) {
+		amin[slot][a] = 0; amax[slot][a] = 0;
+		if (ioctl(fd, EVIOCGABS(ABS_X + a), &ai) == 0) { amin[slot][a] = ai.minimum; amax[slot][a] = ai.maximum; }
+	}
+}
+
 static void open_pads(void)                           /* the serial-pad bridge if it exists, else every gamepad-like device */
 {
 	for (int i = 0; i < 32 && nev < 16; i++) {
@@ -876,17 +898,15 @@ static void open_pads(void)                           /* the serial-pad bridge i
 		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
 		if (!strcmp(name, "galla-serialpad")) {
 			for (int j = 0; j < nev; j++) close(evfd[j]);
-			nev = 0; evfd[nev++] = fd;
+			nev = 0;
+			read_stick_range(nev, fd);
+			evfd[nev++] = fd;
 			break;
 		}
 		for (int c = BTN_JOYSTICK; c <= KEY_MAX; c++) pad += bit(keys, c);
 		for (int c = KEY_UP; c <= KEY_DOWN; c++) arrows += bit(keys, c);
 		if (pad >= 4 || (arrows && bit(keys, KEY_LEFT) && bit(keys, KEY_RIGHT) && bit(keys, KEY_ENTER))) {
-			struct input_absinfo ai;
-			for (int a = 0; a < 2; a++) {
-				amin[nev][a] = 0; amax[nev][a] = 0;
-				if (ioctl(fd, EVIOCGABS(ABS_X + a), &ai) == 0) { amin[nev][a] = ai.minimum; amax[nev][a] = ai.maximum; }
-			}
+			read_stick_range(nev, fd);
 			evfd[nev++] = fd;
 		} else close(fd);
 	}
@@ -1006,7 +1026,10 @@ static bool env_cb(unsigned cmd, void *data)
 		for (; o && o->key; o++) opt_def(o->key, o->default_value ? o->default_value : o->values[0].value);
 		return true; }
 	case RETRO_ENVIRONMENT_SET_GEOMETRY: geom = *(const struct retro_game_geometry *)data; return true;
-	case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: geom = ((const struct retro_system_av_info *)data)->geometry; return true;
+	case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+		const struct retro_system_av_info *i = data;
+		geom = i->geometry; timing = i->timing; timing_dirty = 1;
+		return true; }
 	case RETRO_ENVIRONMENT_SET_HW_RENDER: return false;   /* no GL context here: such cores fall back to RetroArch */
 	case RETRO_ENVIRONMENT_SHUTDOWN: quit = 1; return true;
 	case RETRO_ENVIRONMENT_SET_ROTATION:
@@ -1304,7 +1327,8 @@ int main(int argc, char **argv)
 	memset(&av, 0, sizeof(av)); c_get_system_av_info(&av);
 	geom = av.geometry;
 	if (av.timing.fps < 10 || av.timing.fps > 240) av.timing.fps = 60;
-	arate = (int)(av.timing.sample_rate > 8000 ? av.timing.sample_rate : 44100);
+	timing = av.timing; timing_dirty = 0;
+	arate = (int)(timing.sample_rate > 8000 ? timing.sample_rate : 44100);
 
 	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0) { fprintf(stderr, "gallium: SDL_Init: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
 	/* Shader files on the card (or built in) and a GL ES 2 context: our own GL path. Anything else: the SDL renderer. */
@@ -1326,12 +1350,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "gallium: renderer: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload;
 		}
 	}
-	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
-		SDL_AudioSpec want, have;
-		SDL_zero(want); want.freq = arate; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 512;
-		if ((adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE))) { arate = have.freq; SDL_PauseAudioDevice(adev, 0); }
-		else fprintf(stderr, "gallium: audio: %s (running silent)\n", SDL_GetError());
-	}
+	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) open_audio();
 	open_pads();
 	sram_load();
 	fprintf(stderr, "gallium: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s), video: %s, shader: %s\n", coreid, geom.base_width, geom.base_height,
@@ -1345,6 +1364,12 @@ int main(int argc, char **argv)
 		dump_now = use_gl && dumppath && maxframes && frame + 1 >= maxframes;
 		c_run();
 		audio_flush();
+		if (timing_dirty) {
+			int same_rate = timing.sample_rate == av.timing.sample_rate;
+			av.timing = timing; timing_dirty = 0; next = 0;
+			if (av.timing.fps < 10 || av.timing.fps > 240) av.timing.fps = 60;
+			if (!same_rate && SDL_WasInit(SDL_INIT_AUDIO)) open_audio();
+		}
 		frame++;
 		if (maxframes && frame >= maxframes) break;
 		if (frame % 600 == 0) sram_save(0);
