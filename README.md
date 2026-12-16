@@ -1,7 +1,7 @@
 # Gallium Loader
 
 Gallium is a small libretro core loader for [GallaOS](https://github.com/GallaOS/GallaOS): the alternative to
-RetroArch under **Configuration > Emulators > Core loader** in Mustard. One C file (`src/gallium.c`), SDL2 for video and
+RetroArch under **Configuration > Emulators > Core loader** in Xenon. One C file (`src/gallium.c`), SDL2 for video and
 audio, evdev for input.
 
     gallium <core_libretro.so> <content file>
@@ -12,10 +12,10 @@ audio, evdev for input.
 | Audio | SDL2 queue on the ALSA card galla-session picks; paced by the sound card; volume from `ROMS:/galla/volume` |
 | Input | evdev pad (`galla-serialpad` first), buttons from `ROMS:/galla/inputmap`, hat d-pads, left stick; keyboard on a PC |
 | Saves | `<saves>/<content name>.srm`, read at start, written every ~10 s when changed and on exit (same file names as RetroArch) |
-| Core options | `ROMS:/galla/core-options/<core>.cfg` (`key = "value"`), the file Mustard's Emulators settings write |
+| Core options | `ROMS:/galla/core-options/<core>.cfg` (`key = "value"`), the file Xenon's Emulators settings write |
 | Quit | **Menu + Select**, SIGTERM, or the core's shutdown request |
 
-Not in Gallium: shaders, overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
+Not in Gallium: menus, shaders, overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
 and zipped content for cores that want a plain file, make it exit with status **3**; `galla-session` then starts the same
 game in RetroArch, so leaving Gallium selected is safe.
 
