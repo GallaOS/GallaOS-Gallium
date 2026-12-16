@@ -66,14 +66,17 @@ by the tests).
 
 ## Performance HUD
 
-Gallium can draw a small in-game HUD without an external overlay asset. It reads
-`/mnt/ROMS/galla/overlay.conf` and supports `fps_show`, `framecount_show`, and
-`statistics_show` (`1` to enable, `0` to disable). The FPS value is refreshed once
-per second; the frame counter is the number of frames presented by Gallium; the
-statistics line identifies the active core. For backwards compatibility,
-`/mnt/ROMS/galla/showfps` containing `1` enables the FPS counter when
-`fps_show` is not set in `overlay.conf`.
+Gallium draws the same on-screen counters RetroArch gets from galla-session, from the same switches: **Settings > Show FPS**
+(`ROMS:/galla/showfps` = `1` forces the FPS row on) and `ROMS:/galla/overlay.conf` (else `/etc/galla/overlay.conf`). No overlay
+image asset is needed.
 
-RetroArch additionally supports `memory_show` and `core_status_enable` through
-the same `overlay.conf` file. These OSD counters are separate from GallaOS'
-pause-menu image overlay.
+| Key (`1`/`0`) | Row |
+|---|---|
+| `fps_show` | `FPS`, refreshed every `fps_update_interval` seconds (1-60, default 1) |
+| `framecount_show` | `FRAME`: frames presented by Gallium |
+| `memory_show` | `MEM used/total MB` from `/proc/meminfo` |
+| `statistics_show` | `CORE` name and `VIDEO` mode (GL ES version for hardware cores, GL ES 2, or SDL) |
+| `core_status_enable` | frame size and core FPS, audio rate, frames skipped to keep up |
+
+Only rows whose switch is on **and** that have data are drawn (no `MEM` row if `/proc/meminfo` is unreadable), and the panel
+sizes itself to the rows shown. Older `showframecount` / `showstats` files still work when `overlay.conf` does not set the key.
