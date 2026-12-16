@@ -1223,7 +1223,7 @@ static int hud_flag(const char *name)
 	FILE *f;
 	snprintf(path, sizeof(path), "/mnt/ROMS/galla/%s", name);
 	if (!(f = fopen(path, "r"))) return 0;
-	if (fgets(value, sizeof(value), f)) value[strcspn(value, "\\r\\n")] = 0;
+	if (fgets(value, sizeof(value), f)) value[strcspn(value, "\r\n")] = 0;
 	fclose(f);
 	return !strcmp(value, "1") || !strcasecmp(value, "true") || !strcasecmp(value, "yes") || !strcasecmp(value, "on");
 }
@@ -1236,10 +1236,10 @@ static int hud_config_flag(const char *key, const char *legacy)
 		while (fgets(line, sizeof(line), f)) {
 			if (line[0] == '#' || !(eq = strchr(line, '='))) continue;
 			*eq++ = 0; k = line; v = eq;
-			while (*k == ' ' || *k == '\\t') k++;
-			while (*v == ' ' || *v == '\\t') v++;
-			k[strcspn(k, " \\t\\r\\n")] = 0;
-			v[strcspn(v, " \\t\\r\\n")] = 0;
+			while (*k == ' ' || *k == '\t') k++;
+			while (*v == ' ' || *v == '\t') v++;
+			k[strcspn(k, " \t\r\n")] = 0;
+			v[strcspn(v, " \t\r\n")] = 0;
 			if (!strcmp(k, key)) {
 				fclose(f);
 				return !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcasecmp(v, "on");
@@ -1392,7 +1392,7 @@ static void draw_menu(int sel)
 
 	for (int i = 0; i < MI_N; i++) {
 		int y = MENU_LIST_Y + i * MENU_ROW_H;
-		if (i != sel && (i & 1)) menu_rect(MENU_MARGIN, y, MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_REDD, 120, S);
+		if (i != sel && (i & 1)) menu_rect(MENU_MARGIN, y, MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_REDM, 120, S);
 	}
 	menu_rect(MENU_MARGIN + 2, MENU_LIST_Y + sel * MENU_ROW_H + 2,
 	          MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_BLACK, 110, S);
