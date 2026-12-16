@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include "libretro.h"
 
@@ -35,7 +36,7 @@ static const char *sysdir = "/mnt/ROMS/bios", *savedir = "/mnt/ROMS/galla/saves"
 static const char *volfile = "/mnt/ROMS/galla/volume", *mapfile = "/mnt/ROMS/galla/inputmap";
 static char coreid[96], rombase[256], srampath[512];
 static volatile sig_atomic_t quit;
-static int verbose;
+static int verbose, avenable = 3;                    /* avenable: bit0 video, bit1 audio (cleared video bit = frameskip) */
 
 /* ------------------------------------------------------------------ the core */
 static void *core;
@@ -56,23 +57,37 @@ static int load_core(const char *path)
 
 /* ------------------------------------------------------------------ core options */
 typedef struct { char key[96], val[96]; } KV;
-static KV defs[512], user[512];
-static int ndefs, nuser;
+typedef struct { KV e[512]; short head[1024], next[512]; int n; } KVT;      /* head/next hold index+1, 0 = none */
+static KVT defs, user;
 
-static void kv_set(KV *t, int *n, const char *k, const char *v)
+static unsigned kv_hash(const char *s)
 {
-	for (int i = 0; i < *n; i++) if (!strcmp(t[i].key, k)) { snprintf(t[i].val, sizeof(t[i].val), "%s", v); return; }
-	if (*n >= 512) return;
-	snprintf(t[*n].key, sizeof(t[*n].key), "%s", k);
-	snprintf(t[*n].val, sizeof(t[*n].val), "%s", v);
-	(*n)++;
+	unsigned h = 2166136261u;
+	while (*s) h = (h ^ (unsigned char)*s++) * 16777619u;
+	return (h ^ (h >> 15)) & 1023;
 }
 
-static const char *kv_get(const KV *t, int n, const char *k)
+static KV *kv_find(KVT *t, const char *k)
 {
-	for (int i = 0; i < n; i++) if (!strcmp(t[i].key, k)) return t[i].val;
+	for (int i = t->head[kv_hash(k)]; i; i = t->next[i - 1]) if (!strcmp(t->e[i - 1].key, k)) return &t->e[i - 1];
 	return NULL;
 }
+
+static void kv_set(KVT *t, const char *k, const char *v)
+{
+	KV *e = kv_find(t, k);
+	if (!e) {
+		unsigned h = kv_hash(k);
+		int i;
+		if (t->n >= 512) return;
+		i = t->n++; e = &t->e[i];
+		snprintf(e->key, sizeof(e->key), "%s", k);
+		t->next[i] = t->head[h]; t->head[h] = (short)(i + 1);
+	}
+	snprintf(e->val, sizeof(e->val), "%s", v);
+}
+
+static const char *kv_get(KVT *t, const char *k) { KV *e = kv_find(t, k); return e ? e->val : NULL; }
 
 static void load_user_options(void)     /* key = "value" lines, as galla-ui's core settings write them */
 {
@@ -89,7 +104,7 @@ static void load_user_options(void)     /* key = "value" lines, as galla-ui's co
 		while (*v == ' ' || *v == '\t' || *v == '"') v++;
 		v[strcspn(v, "\r\n")] = 0;
 		for (e = v + strlen(v); e > v && (e[-1] == '"' || e[-1] == ' '); ) *--e = 0;
-		if (*k) kv_set(user, &nuser, k, v);
+		if (*k) kv_set(&user, k, v);
 	}
 	fclose(f);
 }
@@ -110,18 +125,26 @@ static Uint32 sdl_fmt(void)
 	       pixfmt == RETRO_PIXEL_FORMAT_RGB565 ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB555;
 }
 
+static SDL_Rect dst;                                  /* cached letterbox; recomputed only when something changed */
+static int layout_dirty = 1, clears;
+static unsigned lay_w, lay_h;
+static float lay_a;
+
 static void present(void)
 {
-	int ow, oh, dw, dh;
-	float a;
-	SDL_Rect src = { 0, 0, (int)fw, (int)fh }, dst;
+	SDL_Rect src = { 0, 0, (int)fw, (int)fh };
 	if (!tex || !fw || !fh) return;
-	SDL_GetRendererOutputSize(ren, &ow, &oh);
-	a = geom.aspect_ratio > 0 ? geom.aspect_ratio : (float)fw / fh;
-	dh = oh; dw = (int)(dh * a + 0.5f);
-	if (dw > ow) { dw = ow; dh = (int)(dw / a + 0.5f); }
-	dst = (SDL_Rect){ (ow - dw) / 2, (oh - dh) / 2, dw, dh };
-	SDL_RenderClear(ren);
+	if (layout_dirty || lay_w != fw || lay_h != fh || lay_a != geom.aspect_ratio) {
+		int ow, oh, dw, dh;
+		float a = geom.aspect_ratio > 0 ? geom.aspect_ratio : (float)fw / fh;
+		SDL_GetRendererOutputSize(ren, &ow, &oh);
+		dh = oh; dw = (int)(dh * a + 0.5f);
+		if (dw > ow) { dw = ow; dh = (int)(dw / a + 0.5f); }
+		dst = (SDL_Rect){ (ow - dw) / 2, (oh - dh) / 2, dw, dh };
+		lay_w = fw; lay_h = fh; lay_a = geom.aspect_ratio; layout_dirty = 0;
+		clears = 4;                                   /* every swap-chain buffer needs the new black bars */
+	}
+	if (clears > 0) { SDL_RenderClear(ren); clears--; }
 	SDL_RenderCopy(ren, tex, &src, &dst);
 	SDL_RenderPresent(ren);
 }
@@ -133,7 +156,7 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 			if (tex) SDL_DestroyTexture(tex);
 			tex_w = w > 0 ? (int)(w > geom.max_width ? w : geom.max_width) : 1;
 			tex_h = (int)(h > geom.max_height ? h : geom.max_height);
-			tex_fmt = sdl_fmt();
+			tex_fmt = sdl_fmt(); layout_dirty = 1;
 			tex = SDL_CreateTexture(ren, tex_fmt, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
 			if (!tex) { fprintf(stderr, "relish: texture: %s\n", SDL_GetError()); quit = 1; return; }
 		}
@@ -146,21 +169,28 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 
 /* ------------------------------------------------------------------ audio */
 static SDL_AudioDeviceID adev;
-static int arate = 44100, vol = 100;
+static int arate = 44100, vol = 100, avol = 256;      /* avol: volume in 1/256ths */
+#define ABUF 4096
+static int16_t abuf[ABUF * 2];
+static size_t an;
+
+static void audio_flush(void)                         /* once per frame: a single locked SDL_QueueAudio instead of hundreds */
+{
+	if (an && adev && SDL_GetQueuedAudioSize(adev) <= (Uint32)arate * 4 / 3)   /* > 330 ms behind: drop, do not lag */
+		SDL_QueueAudio(adev, abuf, (Uint32)(an * 4));
+	an = 0;
+}
 
 static size_t audio_batch(const int16_t *d, size_t frames)
 {
-	static int16_t tmp[2048 * 2];
+	size_t left = frames;
 	if (!adev || vol <= 0) return frames;
-	if (SDL_GetQueuedAudioSize(adev) > (Uint32)arate * 4 / 3) return frames;   /* > 330 ms behind: drop, do not lag */
-	for (size_t done = 0; done < frames; ) {
-		size_t n = frames - done > 2048 ? 2048 : frames - done;
-		if (vol >= 100) { SDL_QueueAudio(adev, d + done * 2, (Uint32)(n * 4)); }
-		else {
-			for (size_t i = 0; i < n * 2; i++) tmp[i] = (int16_t)(d[done * 2 + i] * vol / 100);
-			SDL_QueueAudio(adev, tmp, (Uint32)(n * 4));
-		}
-		done += n;
+	while (left) {
+		size_t room = ABUF - an, n = left < room ? left : room;
+		if (avol >= 256) memcpy(abuf + an * 2, d, n * 4);
+		else for (size_t i = 0; i < n * 2; i++) abuf[an * 2 + i] = (int16_t)((d[i] * avol) >> 8);
+		an += n; d += n * 2; left -= n;
+		if (an == ABUF) audio_flush();
 	}
 	return frames;
 }
@@ -171,7 +201,7 @@ static void read_volume(void)                         /* percent, written by the
 {
 	FILE *f = fopen(volfile, "r");
 	int v;
-	if (f) { if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 100) vol = v; fclose(f); }
+	if (f) { if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 100) vol = v; fclose(f); avol = vol * 256 / 100; }
 }
 
 /* ------------------------------------------------------------------ input */
@@ -256,8 +286,10 @@ static void input_poll_cb(void)
 	SDL_Event ev;
 	unsigned m = 0;
 	const Uint8 *k;
-	while (SDL_PollEvent(&ev))
+	while (SDL_PollEvent(&ev)) {
 		if (ev.type == SDL_QUIT || (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE)) quit = 1;
+		else if (ev.type == SDL_WINDOWEVENT) layout_dirty = 1;
+	}
 	poll_pads();
 	for (int b = 0; b < B_N; b++)
 		if (rid[b] >= 0 && kmap[b] >= 0 && kmap[b] < (int)sizeof(held) && held[kmap[b]]) m |= 1u << rid[b];
@@ -299,7 +331,7 @@ static void core_log(enum retro_log_level lvl, const char *fmt, ...)
 	va_end(ap);
 }
 
-static void opt_def(const char *key, const char *def) { if (key) kv_set(defs, &ndefs, key, def ? def : ""); }
+static void opt_def(const char *key, const char *def) { if (key) kv_set(&defs, key, def ? def : ""); }
 
 static bool env_cb(unsigned cmd, void *data)
 {
@@ -314,14 +346,14 @@ static bool env_cb(unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_GET_CAN_DUPE: *(bool *)data = true; return true;
 	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: ((struct retro_log_callback *)data)->log = core_log; return true;
 	case RETRO_ENVIRONMENT_GET_LANGUAGE: *(unsigned *)data = RETRO_LANGUAGE_ENGLISH; return true;
-	case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: *(int *)data = 3; return true;
+	case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: *(int *)data = avenable; return true;
 	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS: return true;
 	case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION: *(unsigned *)data = 1; return true;
 	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool *)data = false; return true;
 	case RETRO_ENVIRONMENT_GET_VARIABLE: {
 		struct retro_variable *v = data;
-		const char *s = v->key ? kv_get(user, nuser, v->key) : NULL;
-		if (!s && v->key) s = kv_get(defs, ndefs, v->key);
+		const char *s = v->key ? kv_get(&user, v->key) : NULL;
+		if (!s && v->key) s = kv_get(&defs, v->key);
 		v->value = s;
 		return s != NULL; }
 	case RETRO_ENVIRONMENT_SET_VARIABLES:
@@ -355,8 +387,10 @@ static bool env_cb(unsigned cmd, void *data)
 }
 
 /* ------------------------------------------------------------------ saves */
-static unsigned char *sram_copy;
-static size_t sram_copy_n;
+static unsigned char *sram_copy, *wbuf;
+static size_t sram_copy_n, wn;
+static SDL_Thread *wthr;
+static SDL_atomic_t wbusy, wfail;
 
 static void sram_load(void)
 {
@@ -368,21 +402,40 @@ static void sram_load(void)
 	fclose(f);
 }
 
-static void sram_save(void)                           /* only when it changed; written via a temp file so a power cut cannot truncate it */
+static int sram_write(void *unused)                   /* written via a temp file so a power cut cannot truncate the save */
+{
+	char tmp[520];
+	FILE *f;
+	int ok = 0;
+	(void)unused;
+	snprintf(tmp, sizeof(tmp), "%s.tmp", srampath);
+	if ((f = fopen(tmp, "wb"))) {
+		if (fwrite(wbuf, 1, wn, f) == wn) { fflush(f); fsync(fileno(f)); ok = 1; }
+		fclose(f);
+		if (!ok || rename(tmp, srampath)) { unlink(tmp); ok = 0; }
+	}
+	if (!ok) SDL_AtomicSet(&wfail, 1);
+	SDL_AtomicSet(&wbusy, 0);
+	return 0;
+}
+
+static void sram_save(int sync)                       /* only when it changed; the periodic save runs on a thread */
 {
 	size_t n = c_get_memory_size(RETRO_MEMORY_SAVE_RAM);
 	void *p = c_get_memory_data(RETRO_MEMORY_SAVE_RAM);
-	char tmp[520];
-	FILE *f;
+	unsigned char *nb;
 	if (!n || !p) return;
+	if (wthr) {
+		if (!sync && SDL_AtomicGet(&wbusy)) return;   /* previous write still running: try again next time */
+		SDL_WaitThread(wthr, NULL); wthr = NULL;
+	}
+	if (SDL_AtomicGet(&wfail)) { SDL_AtomicSet(&wfail, 0); free(sram_copy); sram_copy = NULL; sram_copy_n = 0; }   /* retry */
 	if (sram_copy && sram_copy_n == n && !memcmp(sram_copy, p, n)) return;
-	snprintf(tmp, sizeof(tmp), "%s.tmp", srampath);
-	if (!(f = fopen(tmp, "wb"))) return;
-	if (fwrite(p, 1, n, f) != n) { fclose(f); unlink(tmp); return; }
-	fflush(f); fsync(fileno(f)); fclose(f);
-	if (rename(tmp, srampath)) { unlink(tmp); return; }
-	free(sram_copy);
-	if ((sram_copy = malloc(n))) { memcpy(sram_copy, p, n); sram_copy_n = n; }
+	if (!(nb = realloc(wbuf, n))) return;
+	wbuf = nb; wn = n; memcpy(wbuf, p, n);
+	if ((nb = realloc(sram_copy, n))) { sram_copy = nb; sram_copy_n = n; memcpy(sram_copy, p, n); }
+	SDL_AtomicSet(&wbusy, 1);
+	if (sync || !(wthr = SDL_CreateThread(sram_write, "sramwrite", NULL))) sram_write(NULL);
 }
 
 /* ------------------------------------------------------------------ main */
@@ -398,6 +451,7 @@ int main(int argc, char **argv)
 	const char *base, *dot, *cpath, *rpath, *fr;
 	void *rom = NULL;
 	long maxframes = 0, frame = 0;
+	int skips = 0;
 	Uint64 freq, next = 0;
 	int rc = 0;
 
@@ -464,25 +518,39 @@ int main(int argc, char **argv)
 	sram_load();
 	fprintf(stderr, "relish: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s)\n", coreid, geom.base_width, geom.base_height, av.timing.fps, arate, nev);
 
+	setpriority(PRIO_PROCESS, 0, -8);                 /* best effort (needs root); the core is the only thing that matters */
 	freq = SDL_GetPerformanceFrequency();
 	while (!quit) {
+		int behind = 0;
 		c_run();
+		audio_flush();
 		frame++;
 		if (maxframes && frame >= maxframes) break;
-		if (frame % 600 == 0) sram_save();
+		if (frame % 600 == 0) sram_save(0);
 		if (frame % 60 == 0) read_volume();
-		if (adev) {                                   /* the sound card is the clock: keep about two frames of audio queued */
-			Uint32 want = (Uint32)(arate / av.timing.fps) * 4 * 2;
-			for (int w = 0; w < 40 && SDL_GetQueuedAudioSize(adev) > want; w++) SDL_Delay(1);
-		} else {
+		if (adev && vol > 0) {                        /* the sound card is the clock: keep about two frames of audio queued */
+			Uint32 want = (Uint32)(arate / av.timing.fps) * 4 * 2, q = SDL_GetQueuedAudioSize(adev);
+			behind = frame > 30 && q < want / 2;      /* audio about to run dry: the core is too slow */
+			if (q > want) {                           /* one exact sleep instead of up to 40 x 1 ms polls */
+				Uint32 ms = (Uint32)((Uint64)(q - want) * 1000 / ((Uint64)arate * 4));
+				if (ms > 40) ms = 40;
+				if (ms) SDL_Delay(ms);
+			}
+			next = 0;
+		} else {                                      /* no sound device, or muted (nothing queued to wait on) */
 			Uint64 now = SDL_GetPerformanceCounter(), step = (Uint64)(freq / av.timing.fps);
 			if (!next) next = now;
 			next += step;
 			if (now > next + freq / 4) next = now;    /* far behind (or just woken from sleep): do not rush to catch up */
-			else if (next > now && (next - now) * 1000 / freq) SDL_Delay((Uint32)((next - now) * 1000 / freq));
+			else if (next > now) {
+				Uint32 ms = (Uint32)((next - now) * 1000 / freq);
+				if (ms) SDL_Delay(ms);
+			} else behind = frame > 30 && now > next + step / 2;
 		}
+		if (behind && skips < 2) { avenable = 2; skips++; }   /* let the core skip rendering; never more than 2 in a row */
+		else { avenable = 3; skips = 0; }
 	}
-	sram_save();
+	sram_save(1);
 	fprintf(stderr, "relish: %ld frames\n", frame);
 unload:
 	c_unload_game();
@@ -494,6 +562,6 @@ out:
 	if (win) SDL_DestroyWindow(win);
 	SDL_Quit();
 	for (int i = 0; i < nev; i++) close(evfd[i]);
-	free(rom); free(sram_copy);
+	free(rom); free(sram_copy); free(wbuf);
 	return rc;
 }
