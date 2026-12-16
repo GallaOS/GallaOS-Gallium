@@ -1,10 +1,10 @@
-# Relish Loader
+# Gallium Loader
 
-Relish is a small libretro core loader for [GallaOS](https://github.com/GallaOS/GallaOS): the alternative to
-RetroArch under **Configuration > Emulators > Core loader** in Mustard. One C file (`src/relish.c`), SDL2 for video and
+Gallium is a small libretro core loader for [GallaOS](https://github.com/GallaOS/GallaOS): the alternative to
+RetroArch under **Configuration > Emulators > Core loader** in Mustard. One C file (`src/gallium.c`), SDL2 for video and
 audio, evdev for input.
 
-    relish <core_libretro.so> <content file>
+    gallium <core_libretro.so> <content file>
 
 | | |
 |---|---|
@@ -15,17 +15,17 @@ audio, evdev for input.
 | Core options | `ROMS:/galla/core-options/<core>.cfg` (`key = "value"`), the file Mustard's Emulators settings write |
 | Quit | **Menu + Select**, SIGTERM, or the core's shutdown request |
 
-Not in Relish: menus, shaders, overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
+Not in Gallium: shaders, overlays, save states, cheats, netplay, rewind. Cores that need a hardware (GL) context,
 and zipped content for cores that want a plain file, make it exit with status **3**; `galla-session` then starts the same
-game in RetroArch, so leaving Relish selected is safe.
+game in RetroArch, so leaving Gallium selected is safe.
 
 ## Build / test on a PC
 
     make          # needs SDL2 dev files
     make test     # headless: dummy core, SRAM, core options, hardware-core hand-over
 
-`RELISH_WINDOW=1` runs in a window (arrows, X/Z = A/B, S/A = X/Y, Q/W = L/R, Enter, Right Shift, Esc).
-Other variables: `RELISH_SYSTEM_DIR`, `RELISH_SAVE_DIR`, `RELISH_OPTIONS_DIR`, `RELISH_VOLUME_FILE`, `RELISH_INPUTMAP`,
-`RELISH_FRAMES=<n>`, `RELISH_VERBOSE=1`.
+`GALLIUM_WINDOW=1` runs in a window (arrows, X/Z = A/B, S/A = X/Y, Q/W = L/R, Enter, Right Shift, Esc).
+Other variables: `GALLIUM_SYSTEM_DIR`, `GALLIUM_SAVE_DIR`, `GALLIUM_OPTIONS_DIR`, `GALLIUM_VOLUME_FILE`, `GALLIUM_INPUTMAP`,
+`GALLIUM_FRAMES=<n>`, `GALLIUM_VERBOSE=1`.
 
 `include/libretro.h` is from [libretro-common](https://github.com/libretro/libretro-common) (MIT).
