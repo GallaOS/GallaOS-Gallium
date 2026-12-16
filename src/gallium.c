@@ -5,17 +5,29 @@
  *
  * Loads the core, runs it with SDL2 video/audio and evdev input (the button map is ROMS:/galla/inputmap, the same
  * file Xenon and RetroArch use), and gives it its saves (SRAM) and options (ROMS:/galla/core-options/<core>.cfg).
- * Menu + Select quits. No menus, no overlays, no shaders: that is the point.
+ * Menu + Select quits; a tap of Menu opens a small pause menu (Resume / Restart / Shader / Quit). No overlays, no save
+ * states: that is the point.
+ *
+ * Shaders: single-pass RetroArch-style GLSL (.glsl with VERTEX/FRAGMENT stages, as in GallaOS' shaders folders) run through
+ * an OpenGL ES 2 video path. The shader named in ROMS:/galla/shader is used at start and the pause menu cycles through all
+ * of them. Without a GL ES context (or without any shader file) the plain SDL renderer path is used, as before.
  *
  * Exit status: 0 = ended normally, 1 = error, 3 = this core/content cannot run here (hardware-rendered core, zipped
  * content for a core that wants a file, ...). galla-session starts RetroArch instead when it sees 3.
  *
  * Environment (all optional): GALLIUM_SYSTEM_DIR, GALLIUM_SAVE_DIR, GALLIUM_OPTIONS_DIR, GALLIUM_VOLUME_FILE,
  * GALLIUM_INPUTMAP, GALLIUM_WINDOW=1 (a window instead of fullscreen), GALLIUM_FRAMES=<n> (quit after n frames),
- * GALLIUM_VERBOSE=1 (log the core's INFO/DEBUG lines too).
+ * GALLIUM_VERBOSE=1 (log the core's INFO/DEBUG lines too), GALLIUM_SHADER_FILE (the file holding the shader name),
+ * GALLIUM_SHADER_DIRS (colon-separated shader folders, later ones win a name clash), GALLIUM_SHADER (a shader name, or the
+ * path of a .glsl file, instead of the file), GALLIUM_GL=0 (never use the GL ES path), GALLIUM_DUMP=<file.ppm> (write the
+ * last frame of a GALLIUM_FRAMES run, GL path only).
  */
 #define _GNU_SOURCE
 #include <SDL2/SDL.h>
+#define SDL_USE_BUILTIN_OPENGL_DEFINITIONS 1          /* SDL's own GL ES 2 declarations: no GLES2/gl2.h needed to build */
+#include <SDL2/SDL_opengles2.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -149,6 +161,7 @@ static const unsigned char px_font[PXF_NGLYPH][PXF_H] = {
 
 static const char *sysdir = "/mnt/ROMS/bios", *savedir = "/mnt/ROMS/galla/saves", *optdir = "/mnt/ROMS/galla/core-options";
 static const char *volfile = "/mnt/ROMS/galla/volume", *mapfile = "/mnt/ROMS/galla/inputmap", *themefile = "/mnt/ROMS/galla/colorscheme";
+static const char *shaderfile = "/mnt/ROMS/galla/shader", *shaderdirs = "/usr/share/galla/shaders:/mnt/ROMS/galla/shaders";
 static char coreid[96], rombase[256], srampath[512];
 static volatile sig_atomic_t quit;
 static int verbose, avenable = 3;                    /* avenable: bit0 video, bit1 audio (cleared video bit = frameskip) */
@@ -225,6 +238,9 @@ static void load_user_options(void)     /* key = "value" lines, as galla-ui's co
 }
 
 /* ------------------------------------------------------------------ video */
+/* Two paths. With shader files available and a GL ES 2 context the frame is drawn by our own GL code (use_gl): the game
+ * texture goes through the chosen shader, and the pause menu's rectangles are drawn by a flat-colour program. Otherwise
+ * (no shader files, no GL: software or dummy video) it is the SDL renderer, nearest-neighbour or smooth or scanlines. */
 static SDL_Window *win;
 static SDL_Renderer *ren;
 static SDL_Texture *tex;
@@ -233,6 +249,7 @@ static Uint32 tex_fmt;
 static enum retro_pixel_format pixfmt = RETRO_PIXEL_FORMAT_0RGB1555;
 static struct retro_game_geometry geom;
 static unsigned fw, fh;
+static int use_gl;
 
 static Uint32 sdl_fmt(void)
 {
@@ -240,26 +257,485 @@ static Uint32 sdl_fmt(void)
 	       pixfmt == RETRO_PIXEL_FORMAT_RGB565 ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB555;
 }
 
-static int shader;                                    /* in-game menu "Shader": 0 none, 1 smooth, 2 scanlines */
+/* ---- the shader list: entry 0 None, 1 Smooth, 2 Scanlines (built in), then one entry per .glsl file found */
+#define SH_BUILTIN 3
+#define MAXSH 64
+typedef struct {
+	GLuint prog;
+	GLint u_mvp, u_tex, u_texsize, u_insize, u_outsize, u_frame, u_dir;
+	int frame_int, dir_int;                           /* FrameCount / FrameDirection declared as int (else float) */
+} GLProg;
+typedef struct { char name[64], disp[48], path[512]; int state; GLProg gp; } Shader;   /* state: 0 not built yet, 1 built, -1 failed */
+static Shader sh[MAXSH] = { { "none", "None", "", 0, {0} }, { "smooth", "Smooth", "", 0, {0} }, { "scanlines", "Scanlines", "", 0, {0} } };
+static int nsh = SH_BUILTIN;
+static int shader;                                    /* in-game menu "Shader": index into sh[] */
+
+static int sh_goodname(const char *n)                 /* the same rule galla-session applies to ROMS:/galla/shader */
+{
+	if (!*n || *n == '.') return 0;
+	for (; *n; n++) if (!isalnum((unsigned char)*n) && *n != '.' && *n != '_' && *n != '-') return 0;
+	return 1;
+}
+
+static void sh_title(Shader *s)                       /* "// galla-name: X" in the first lines, else the file name made readable */
+{
+	char line[160], nm[sizeof(s->name)];
+	FILE *f;
+	memcpy(nm, s->name, sizeof(nm));
+	snprintf(s->disp, sizeof(s->disp), "%.47s", nm);
+	for (char *p = s->disp; *p; p++) if (*p == '-' || *p == '_') *p = ' ';
+	s->disp[0] = (char)toupper((unsigned char)s->disp[0]);
+	if (!(f = fopen(s->path, "r"))) return;
+	for (int i = 0; i < 10 && fgets(line, sizeof(line), f); i++) {
+		char *k = strstr(line, "galla-name:"), *e;
+		if (line[0] != '/' || line[1] != '/' || !k) continue;
+		for (k += 11; *k == ' ' || *k == '\t'; ) k++;
+		k[strcspn(k, "\r\n")] = 0;
+		for (e = k + strlen(k); e > k && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
+		if (*k) snprintf(s->disp, sizeof(s->disp), "%.47s", k);
+		break;
+	}
+	fclose(f);
+}
+
+static int sh_add(const char *name, const char *path)  /* a later folder wins a name clash; returns the entry index or 0 */
+{
+	int i;
+	for (i = SH_BUILTIN; i < nsh; i++) if (!strcmp(sh[i].name, name)) break;
+	if (i == nsh) { if (nsh >= MAXSH) return 0; nsh++; }
+	memset(&sh[i], 0, sizeof(sh[i]));
+	snprintf(sh[i].name, sizeof(sh[i].name), "%s", name);
+	snprintf(sh[i].path, sizeof(sh[i].path), "%s", path);
+	sh_title(&sh[i]);
+	return i;
+}
+
+static int sh_cmp(const void *a, const void *b) { return strcasecmp(((const Shader *)a)->disp, ((const Shader *)b)->disp); }
+
+static void sh_scan(void)                             /* every <name>.glsl in the shader folders, sorted by menu name */
+{
+	char dirs[1024], *save = NULL, *d;
+	snprintf(dirs, sizeof(dirs), "%s", shaderdirs);
+	for (d = strtok_r(dirs, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+		DIR *dir = opendir(d);
+		struct dirent *e;
+		if (!dir) continue;
+		while ((e = readdir(dir))) {
+			char name[64], path[512];
+			size_t n = strlen(e->d_name);
+			if (n < 6 || n - 5 >= sizeof(name) || strcmp(e->d_name + n - 5, ".glsl")) continue;
+			memcpy(name, e->d_name, n - 5); name[n - 5] = 0;
+			if (!sh_goodname(name) || !strcmp(name, "none")) continue;   /* none.glsl is the pass-through "Off" entry: built in already */
+			snprintf(path, sizeof(path), "%s/%s", d, e->d_name);
+			sh_add(name, path);
+		}
+		closedir(dir);
+	}
+	qsort(sh + SH_BUILTIN, nsh - SH_BUILTIN, sizeof(Shader), sh_cmp);
+}
+
+static int sh_find(const char *name) { for (int i = SH_BUILTIN; i < nsh; i++) if (!strcmp(sh[i].name, name)) return i; return 0; }
+
+static void sh_init(void)                             /* scan, then pick the shader named in ROMS:/galla/shader (or GALLIUM_SHADER) */
+{
+	char want[512] = "";
+	const char *e = getenv("GALLIUM_SHADER");
+	sh_scan();
+	if (e && *e) snprintf(want, sizeof(want), "%s", e);
+	else {
+		FILE *f = fopen(shaderfile, "r");
+		if (f) { if (fgets(want, sizeof(want), f)) want[strcspn(want, "\r\n")] = 0; fclose(f); }
+	}
+	if (strchr(want, '/')) {                          /* a path: use that very file */
+		const char *b = strrchr(want, '/') + 1;
+		char name[64];
+		size_t n = strlen(b);
+		if (n > 5 && n - 5 < sizeof(name) && !strcmp(b + n - 5, ".glsl")) {
+			memcpy(name, b, n - 5); name[n - 5] = 0;
+			shader = sh_goodname(name) ? sh_add(name, want) : 0;
+		}
+	} else if (sh_goodname(want)) shader = sh_find(want);
+	if (!shader && *want && strcmp(want, "none")) fprintf(stderr, "gallium: shader '%s' not found\n", want);
+}
+
+/* ---- GL ES 2 entry points, looked up through SDL so nothing extra is linked */
+#define GLFN(n) static __typeof__(gl##n) *g##n
+GLFN(CreateShader); GLFN(ShaderSource); GLFN(CompileShader); GLFN(GetShaderiv); GLFN(GetShaderInfoLog); GLFN(DeleteShader);
+GLFN(CreateProgram); GLFN(AttachShader); GLFN(BindAttribLocation); GLFN(LinkProgram); GLFN(GetProgramiv);
+GLFN(GetProgramInfoLog); GLFN(DeleteProgram); GLFN(UseProgram); GLFN(GetUniformLocation); GLFN(GetActiveUniform);
+GLFN(Uniform1i); GLFN(Uniform1f); GLFN(Uniform2f); GLFN(Uniform4f); GLFN(UniformMatrix4fv);
+GLFN(GenTextures); GLFN(DeleteTextures); GLFN(BindTexture); GLFN(TexImage2D); GLFN(TexSubImage2D); GLFN(TexParameteri);
+GLFN(ActiveTexture); GLFN(PixelStorei); GLFN(Viewport); GLFN(Clear); GLFN(ClearColor); GLFN(Enable); GLFN(Disable);
+GLFN(BlendFunc); GLFN(EnableVertexAttribArray); GLFN(DisableVertexAttribArray); GLFN(VertexAttribPointer);
+GLFN(VertexAttrib4f); GLFN(DrawArrays); GLFN(GetString); GLFN(ReadPixels);
+
+static int gl_load(void)
+{
+#define GLL(n) if (!(g##n = (__typeof__(g##n))SDL_GL_GetProcAddress("gl" #n))) { fprintf(stderr, "gallium: no gl" #n "\n"); return 0; }
+	GLL(CreateShader) GLL(ShaderSource) GLL(CompileShader) GLL(GetShaderiv) GLL(GetShaderInfoLog) GLL(DeleteShader)
+	GLL(CreateProgram) GLL(AttachShader) GLL(BindAttribLocation) GLL(LinkProgram) GLL(GetProgramiv) GLL(GetProgramInfoLog)
+	GLL(DeleteProgram) GLL(UseProgram) GLL(GetUniformLocation) GLL(GetActiveUniform) GLL(Uniform1i) GLL(Uniform1f)
+	GLL(Uniform2f) GLL(Uniform4f) GLL(UniformMatrix4fv) GLL(GenTextures) GLL(DeleteTextures) GLL(BindTexture) GLL(TexImage2D)
+	GLL(TexSubImage2D) GLL(TexParameteri) GLL(ActiveTexture) GLL(PixelStorei) GLL(Viewport) GLL(Clear) GLL(ClearColor)
+	GLL(Enable) GLL(Disable) GLL(BlendFunc) GLL(EnableVertexAttribArray) GLL(DisableVertexAttribArray)
+	GLL(VertexAttribPointer) GLL(VertexAttrib4f) GLL(DrawArrays) GLL(GetString) GLL(ReadPixels)
+	return 1;
+}
+
+/* Built-in shaders, in the same one-file form as the .glsl files: VERTEX and FRAGMENT stages picked by a #define. */
+#define SH_VERT "attribute vec4 VertexCoord;\nattribute vec4 TexCoord;\nvarying vec2 vTex;\nuniform mat4 MVPMatrix;\n" \
+	"void main() { gl_Position = MVPMatrix * VertexCoord; vTex = TexCoord.xy; }\n"
+static const char SRC_PASS[] = "#if defined(VERTEX)\n" SH_VERT "#elif defined(FRAGMENT)\n"
+	"varying vec2 vTex;\nuniform sampler2D Texture;\n"
+	"void main() { gl_FragColor = vec4(texture2D(Texture, vTex).rgb, 1.0); }\n#endif\n";
+static const char SRC_SCAN[] = "#if defined(VERTEX)\n" SH_VERT "#elif defined(FRAGMENT)\n"   /* dark band on the lower third of each source row */
+	"varying vec2 vTex;\nuniform sampler2D Texture;\nuniform vec2 TextureSize;\nuniform vec2 InputSize;\nuniform vec2 OutputSize;\n"
+	"void main() {\n\tvec3 c = texture2D(Texture, vTex).rgb;\n"
+	"\tif (OutputSize.y >= InputSize.y * 2.0 && fract(vTex.y * TextureSize.y) > 0.6667) c *= 0.57;\n"
+	"\tgl_FragColor = vec4(c, 1.0);\n}\n#endif\n";
+static const char SRC_FLAT_V[] = "attribute vec2 P;\nattribute vec4 C;\nuniform vec2 Win;\nvarying vec4 vC;\n"   /* menu rectangles */
+	"void main() { gl_Position = vec4(P.x / Win.x * 2.0 - 1.0, 1.0 - P.y / Win.y * 2.0, 0.0, 1.0); vC = C; }\n";
+static const char SRC_FLAT_F[] = "precision mediump float;\nvarying vec4 vC;\nvoid main() { gl_FragColor = vC; }\n";
+
+static SDL_GLContext glctx;
+static GLuint gltex, flat_prog;
+static GLint flat_win;
+static int bgra_ext, gl_ow, gl_oh;
+static unsigned char *stage;
+static size_t stage_n;
+static unsigned gl_frames;
+
+static int sets_precision(const char *t)              /* does the shader declare "precision <lowp|mediump|highp> ..." itself (comments do not count)? */
+{
+	while (*t) {
+		size_t n = strcspn(t, "\n"), c = 0;
+		const char *p;
+		while (c + 1 < n && !(t[c] == '/' && t[c + 1] == '/')) c++;      /* the part of the line before any // comment */
+		if (c + 1 >= n) c = n;
+		for (p = t; p + 9 <= t + c; p++) {
+			if (strncmp(p, "precision", 9) || (p > t && (isalnum((unsigned char)p[-1]) || p[-1] == '_'))) continue;
+			for (p += 9; p < t + c && (*p == ' ' || *p == '\t'); ) p++;
+			if (!strncmp(p, "lowp", 4) || !strncmp(p, "mediump", 7) || !strncmp(p, "highp", 5)) return 1;
+			break;
+		}
+		t += n + (t[n] == '\n');
+	}
+	return 0;
+}
+
+static GLuint gl_stage(GLenum type, const char *text, const char *name)
+{
+	static const char fprec[] = "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n#endif\n";
+	const char *def = type == GL_VERTEX_SHADER ? "#define VERTEX 1\n" : "#define FRAGMENT 1\n", *src[5];
+	char *body = strdup(text), ver[72] = "";
+	GLuint s;
+	GLint ok = 0;
+	if (!body) return 0;
+	for (char *p = body; p; p = (p = strchr(p, '\n')) ? p + 1 : NULL) {       /* "#version" has to come first: lift it out of the file */
+		char *q = p;
+		while (*q == ' ' || *q == '\t') q++;
+		if (!strncmp(q, "#version", 8)) {
+			size_t n = strcspn(q, "\r\n");
+			if (n > 64) n = 64;
+			memcpy(ver, q, n); ver[n] = '\n'; ver[n + 1] = 0;
+			q[0] = q[1] = '/';                    /* the rest of that line becomes a comment */
+			break;
+		}
+	}
+	src[0] = ver; src[1] = def;
+	src[2] = type == GL_FRAGMENT_SHADER && !sets_precision(body) ? fprec : "";   /* GLES fragment shaders have no default float precision */
+	src[3] = "#line 1\n"; src[4] = body;
+	s = gCreateShader(type);
+	gShaderSource(s, 5, src, NULL);
+	gCompileShader(s);
+	gGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+	free(body);
+	if (!ok) {
+		char log[512] = "";
+		gGetShaderInfoLog(s, sizeof(log) - 1, NULL, log);
+		fprintf(stderr, "gallium: shader %s (%s): %s", name, type == GL_VERTEX_SHADER ? "vertex" : "fragment", log);
+		if (!*log || log[strlen(log) - 1] != '\n') fputc('\n', stderr);
+		gDeleteShader(s);
+		return 0;
+	}
+	return s;
+}
+
+static GLuint gl_link(GLuint vs, GLuint fs, const char *const *attr, const char *name)
+{
+	GLuint p = gCreateProgram();
+	GLint ok = 0;
+	gAttachShader(p, vs); gAttachShader(p, fs);
+	for (int i = 0; attr[i]; i++) gBindAttribLocation(p, (GLuint)(attr[i][0] == '*' ? 2 : i), attr[i] + (attr[i][0] == '*'));
+	gLinkProgram(p);
+	gDeleteShader(vs); gDeleteShader(fs);
+	gGetProgramiv(p, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		char log[512] = "";
+		gGetProgramInfoLog(p, sizeof(log) - 1, NULL, log);
+		fprintf(stderr, "gallium: shader %s (link): %s", name, log);
+		if (!*log || log[strlen(log) - 1] != '\n') fputc('\n', stderr);
+		gDeleteProgram(p);
+		return 0;
+	}
+	return p;
+}
+
+static char *slurp(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	char *b = NULL;
+	long n;
+	if (!f) return NULL;
+	fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+	if (n > 0 && n <= 262144 && (b = malloc(n + 1)) && fread(b, 1, n, f) == (size_t)n) b[n] = 0;
+	else { free(b); b = NULL; }
+	fclose(f);
+	return b;
+}
+
+static int gl_build(int i)                            /* compile and link entry i once; 0 when it cannot be used */
+{
+	static const char *const attrs[] = { "VertexCoord", "TexCoord", "*COLOR", "*Color", NULL };   /* locations 0, 1, 2, 2 */
+	Shader *s = &sh[i];
+	GLProg *g = &s->gp;
+	char *file = NULL;
+	const char *text;
+	GLuint vs, fs;
+	GLint nu;
+	if (s->state) return s->state > 0;
+	if (i == 1) {                                     /* Smooth is the pass-through program with linear filtering */
+		if (!gl_build(0)) { s->state = -1; return 0; }
+		*g = sh[0].gp; s->state = 1; return 1;
+	}
+	text = i == 0 ? SRC_PASS : i == 2 ? SRC_SCAN : (file = slurp(s->path));
+	s->state = -1;
+	if (!text) { fprintf(stderr, "gallium: cannot read shader %s\n", s->path); return 0; }
+	vs = gl_stage(GL_VERTEX_SHADER, text, s->name);
+	fs = vs ? gl_stage(GL_FRAGMENT_SHADER, text, s->name) : 0;
+	free(file);
+	if (!vs || !fs) { if (vs) gDeleteShader(vs); return 0; }
+	if (!(g->prog = gl_link(vs, fs, attrs, s->name))) return 0;
+	g->u_mvp = gGetUniformLocation(g->prog, "MVPMatrix");       g->u_tex = gGetUniformLocation(g->prog, "Texture");
+	g->u_texsize = gGetUniformLocation(g->prog, "TextureSize"); g->u_insize = gGetUniformLocation(g->prog, "InputSize");
+	g->u_outsize = gGetUniformLocation(g->prog, "OutputSize");  g->u_frame = gGetUniformLocation(g->prog, "FrameCount");
+	g->u_dir = gGetUniformLocation(g->prog, "FrameDirection");
+	gGetProgramiv(g->prog, GL_ACTIVE_UNIFORMS, &nu);
+	for (GLint k = 0; k < nu; k++) {                  /* RetroArch declares these as int; accept float too */
+		char nm[64];
+		GLint sz;
+		GLenum ty;
+		gGetActiveUniform(g->prog, (GLuint)k, sizeof(nm), NULL, &sz, &ty, nm);
+		if (!strcmp(nm, "FrameCount")) g->frame_int = ty == GL_INT;
+		if (!strcmp(nm, "FrameDirection")) g->dir_int = ty == GL_INT;
+	}
+	s->state = 1;
+	return 1;
+}
+
+static void gl_filter(void)                           /* "Smooth" = linear sampling of the same texture, every shader file gets nearest */
+{
+	GLint f = shader == 1 ? GL_LINEAR : GL_NEAREST;
+	if (!gltex) return;
+	gBindTexture(GL_TEXTURE_2D, gltex);
+	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+}
+
+static int gl_open(int windowed)                      /* a window with a GL ES 2 context and the built-in programs; 0 = use SDL's renderer */
+{
+	static const char *const fa[] = { "P", "C", NULL };
+	GLuint vs, fs;
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+	SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+	win = windowed ? SDL_CreateWindow("Gallium", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL)
+	               : SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_OPENGL);
+	if (!win) goto fail;
+	if (!(glctx = SDL_GL_CreateContext(win))) goto fail;
+	SDL_GL_SetSwapInterval(0);                        /* paced by the sound card, as on the SDL path */
+	if (!gl_load()) goto fail;
+	if (!gl_build(0)) goto fail;
+	vs = gl_stage(GL_VERTEX_SHADER, SRC_FLAT_V, "menu");
+	fs = vs ? gl_stage(GL_FRAGMENT_SHADER, SRC_FLAT_F, "menu") : 0;
+	if (!vs || !fs) { if (vs) gDeleteShader(vs); goto fail; }
+	if (!(flat_prog = gl_link(vs, fs, fa, "menu"))) goto fail;
+	flat_win = gGetUniformLocation(flat_prog, "Win");
+	{
+		const char *ext = (const char *)gGetString(GL_EXTENSIONS);
+		bgra_ext = ext && strstr(ext, "GL_EXT_texture_format_BGRA8888") && !getenv("GALLIUM_GL_NOBGRA");
+	}
+	gPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	return 1;
+fail:
+	fprintf(stderr, "gallium: no GL ES 2 here (%s), using the plain SDL renderer\n", SDL_GetError());
+	if (glctx) { SDL_GL_DeleteContext(glctx); glctx = NULL; }
+	if (win) { SDL_DestroyWindow(win); win = NULL; }
+	SDL_GL_ResetAttributes();
+	return 0;
+}
+
+static void gl_close(void)
+{
+	if (!glctx) return;
+	for (int i = 0; i < nsh; i++) if (i != 1 && sh[i].state > 0) gDeleteProgram(sh[i].gp.prog);
+	if (flat_prog) gDeleteProgram(flat_prog);
+	if (gltex) gDeleteTextures(1, &gltex);
+	SDL_GL_DeleteContext(glctx); glctx = NULL;
+}
+
+static void out_size(int *w, int *h) { if (use_gl) SDL_GL_GetDrawableSize(win, w, h); else SDL_GetRendererOutputSize(ren, w, h); }
+
 static SDL_Rect dst;                                  /* cached letterbox; recomputed only when something changed */
 static int layout_dirty = 1, clears;
 static unsigned lay_w, lay_h;
 static float lay_a;
 
-static void draw_game(void)                            /* the game frame, without presenting (the menu draws over it) */
+static void layout(void)
 {
-	SDL_Rect src = { 0, 0, (int)fw, (int)fh };
-	if (!tex || !fw || !fh) return;
 	if (layout_dirty || lay_w != fw || lay_h != fh || lay_a != geom.aspect_ratio) {
 		int ow, oh, dw, dh;
 		float a = geom.aspect_ratio > 0 ? geom.aspect_ratio : (float)fw / fh;
-		SDL_GetRendererOutputSize(ren, &ow, &oh);
+		out_size(&ow, &oh);
 		dh = oh; dw = (int)(dh * a + 0.5f);
 		if (dw > ow) { dw = ow; dh = (int)(dw / a + 0.5f); }
 		dst = (SDL_Rect){ (ow - dw) / 2, (oh - dh) / 2, dw, dh };
 		lay_w = fw; lay_h = fh; lay_a = geom.aspect_ratio; layout_dirty = 0;
 		clears = 4;                                   /* every swap-chain buffer needs the new black bars */
 	}
+}
+
+/* ---- GL path */
+static void gl_frame(const void *data, unsigned w, unsigned h, size_t pitch)   /* upload one core frame */
+{
+	const unsigned char *src = data;
+	GLenum fmt, type, ifmt;
+	size_t bpp = pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2, row = (size_t)w * bpp;
+	const void *up = data;
+	int convert = pixfmt == RETRO_PIXEL_FORMAT_0RGB1555 || (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 && !bgra_ext);
+	if (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) { fmt = ifmt = bgra_ext ? GL_BGRA_EXT : GL_RGBA; type = GL_UNSIGNED_BYTE; }
+	else { fmt = ifmt = GL_RGB; type = GL_UNSIGNED_SHORT_5_6_5; }        /* 0RGB1555 is widened to 565 below */
+	if (!gltex || tex_w < (int)w || tex_h < (int)h) {
+		if (gltex) gDeleteTextures(1, &gltex);
+		tex_w = (int)(w > geom.max_width ? w : geom.max_width);
+		tex_h = (int)(h > geom.max_height ? h : geom.max_height);
+		gGenTextures(1, &gltex);
+		gBindTexture(GL_TEXTURE_2D, gltex);
+		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		gTexImage2D(GL_TEXTURE_2D, 0, (GLint)ifmt, tex_w, tex_h, 0, fmt, type, NULL);
+		gl_filter(); layout_dirty = 1;
+	}
+	if (convert || pitch != row) {                    /* a tightly packed copy: GL ES 2 has no row-length setting */
+		size_t need = row * h;
+		if (stage_n < need) { unsigned char *nb = realloc(stage, need); if (!nb) return; stage = nb; stage_n = need; }
+		for (unsigned y = 0; y < h; y++, src += pitch) {
+			unsigned char *o = stage + y * row;
+			if (pixfmt == RETRO_PIXEL_FORMAT_0RGB1555)
+				for (unsigned x = 0; x < w; x++) {
+					unsigned v = ((const uint16_t *)src)[x], g5 = (v >> 5) & 31;
+					((uint16_t *)o)[x] = (uint16_t)(((v & 0x7c00) << 1) | (((g5 << 1) | (g5 >> 4)) << 5) | (v & 31));
+				}
+			else if (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 && !bgra_ext)
+				for (unsigned x = 0; x < w; x++) {        /* B G R X in memory -> R G B A */
+					o[x * 4] = src[x * 4 + 2]; o[x * 4 + 1] = src[x * 4 + 1]; o[x * 4 + 2] = src[x * 4]; o[x * 4 + 3] = 255;
+				}
+			else memcpy(o, src, row);
+		}
+		up = stage;
+	}
+	gBindTexture(GL_TEXTURE_2D, gltex);
+	gTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, fmt, type, up);
+}
+
+typedef struct { float x, y; Uint8 r, g, b, a; } RV;  /* the menu's rectangles are batched: two triangles each */
+#define MAXRECT 4096
+static RV rv[MAXRECT * 6];
+static int nrv;
+
+static void gl_flush_rects(void)
+{
+	if (!nrv) return;
+	gViewport(0, 0, gl_ow, gl_oh);
+	gEnable(GL_BLEND); gBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	gUseProgram(flat_prog);
+	gUniform2f(flat_win, (float)gl_ow, (float)gl_oh);
+	gEnableVertexAttribArray(0); gEnableVertexAttribArray(1);
+	gVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(RV), &rv[0].x);
+	gVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(RV), &rv[0].r);
+	gDrawArrays(GL_TRIANGLES, 0, nrv);
+	gDisableVertexAttribArray(0); gDisableVertexAttribArray(1);
+	gDisable(GL_BLEND);
+	nrv = 0;
+}
+
+static void gl_rect(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+{
+	float x0 = (float)x, y0 = (float)y, x1 = (float)(x + w), y1 = (float)(y + h);
+	RV *v;
+	if (nrv + 6 > MAXRECT * 6) gl_flush_rects();
+	v = &rv[nrv]; nrv += 6;
+	v[0] = (RV){ x0, y0, r, g, b, a }; v[1] = (RV){ x1, y0, r, g, b, a }; v[2] = (RV){ x0, y1, r, g, b, a };
+	v[3] = (RV){ x1, y0, r, g, b, a }; v[4] = (RV){ x1, y1, r, g, b, a }; v[5] = (RV){ x0, y1, r, g, b, a };
+}
+
+static int dump_now;                                  /* GALLIUM_DUMP: the frame being presented is the one to write out */
+static const char *dumppath;
+
+static void gl_dump(void)
+{
+	unsigned char *px = malloc((size_t)gl_ow * gl_oh * 4);
+	FILE *f = px ? fopen(dumppath, "wb") : NULL;
+	if (f) {
+		gReadPixels(0, 0, gl_ow, gl_oh, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		fprintf(f, "P6\n%d %d\n255\n", gl_ow, gl_oh);
+		for (int y = gl_oh - 1; y >= 0; y--)
+			for (int x = 0; x < gl_ow; x++) fwrite(px + ((size_t)y * gl_ow + x) * 4, 1, 3, f);
+	}
+	if (f) fclose(f);
+	free(px);
+}
+
+static void gl_draw_game(void)
+{
+	static const float mvp[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+	const GLProg *g = &sh[shader].gp;
+	float u1 = (float)fw / tex_w, v1 = (float)fh / tex_h;
+	float va[16] = { -1, 1, 0, 0,   1, 1, u1, 0,   -1, -1, 0, v1,   1, -1, u1, v1 };
+	out_size(&gl_ow, &gl_oh);
+	layout();
+	gViewport(0, 0, gl_ow, gl_oh);
+	gDisable(GL_BLEND);
+	gClearColor(0.f, 0.f, 0.f, 1.f);
+	gClear(GL_COLOR_BUFFER_BIT);                      /* the black bars, every frame: cheap, and no swap-chain bookkeeping */
+	gViewport(dst.x, gl_oh - dst.y - dst.h, dst.w, dst.h);
+	gUseProgram(g->prog);
+	gActiveTexture(GL_TEXTURE0); gBindTexture(GL_TEXTURE_2D, gltex);
+	gUniformMatrix4fv(g->u_mvp, 1, GL_FALSE, mvp);
+	gUniform1i(g->u_tex, 0);
+	gUniform2f(g->u_texsize, (float)tex_w, (float)tex_h);
+	gUniform2f(g->u_insize, (float)fw, (float)fh);
+	gUniform2f(g->u_outsize, (float)dst.w, (float)dst.h);
+	if (g->frame_int) gUniform1i(g->u_frame, (GLint)gl_frames); else gUniform1f(g->u_frame, (float)gl_frames);
+	if (g->dir_int) gUniform1i(g->u_dir, 1); else gUniform1f(g->u_dir, 1.f);
+	gEnableVertexAttribArray(0); gEnableVertexAttribArray(1);
+	gVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), va);
+	gVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), va + 2);
+	gVertexAttrib4f(2, 1.f, 1.f, 1.f, 1.f);           /* COLOR, for shaders that declare it */
+	gDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	gDisableVertexAttribArray(0); gDisableVertexAttribArray(1);
+}
+
+/* ---- SDL renderer path */
+static void draw_game(void)                            /* the game frame, without presenting (the menu draws over it) */
+{
+	SDL_Rect src = { 0, 0, (int)fw, (int)fh };
+	if (!fw || !fh) return;
+	if (use_gl) { if (gltex) gl_draw_game(); return; }
+	if (!tex) return;
+	layout();
 	if (clears > 0) { SDL_RenderClear(ren); clears--; }
 	SDL_RenderCopy(ren, tex, &src, &dst);
 	if (shader == 2 && fh <= 1200 && dst.h >= (int)fh * 2) {      /* scanlines: a dark band on the lower part of each source row */
@@ -276,33 +752,43 @@ static void draw_game(void)                            /* the game frame, withou
 
 static void apply_scale(void)                         /* "smooth" = linear scaling of the same texture */
 {
+	if (use_gl) { gl_filter(); return; }
 #if SDL_VERSION_ATLEAST(2, 0, 12)
 	if (tex) SDL_SetTextureScaleMode(tex, shader == 1 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
 #endif
 }
 
+static void flip(void)                                 /* show what was drawn (and, on the GL path, the menu rectangles queued on top) */
+{
+	if (use_gl) { gl_flush_rects(); if (dump_now) { gl_dump(); dump_now = 0; } SDL_GL_SwapWindow(win); }
+	else SDL_RenderPresent(ren);
+}
+
 static void present(void)
 {
-	if (!tex || !fw || !fh) return;
+	if (!fw || !fh || !(use_gl ? gltex != 0 : tex != NULL)) return;
 	draw_game();
-	SDL_RenderPresent(ren);
+	flip();
 }
 
 static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 {
 	if (data && w && h) {
-		if (!tex || tex_w < (int)w || tex_h < (int)h || tex_fmt != sdl_fmt()) {
-			if (tex) SDL_DestroyTexture(tex);
-			tex_w = w > 0 ? (int)(w > geom.max_width ? w : geom.max_width) : 1;
-			tex_h = (int)(h > geom.max_height ? h : geom.max_height);
-			tex_fmt = sdl_fmt(); layout_dirty = 1;
-			tex = SDL_CreateTexture(ren, tex_fmt, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
-			if (!tex) { fprintf(stderr, "gallium: texture: %s\n", SDL_GetError()); quit = 1; return; }
-			apply_scale();
+		if (use_gl) { gl_frame(data, w, h, pitch); gl_frames++; fw = w; fh = h; }
+		else {
+			if (!tex || tex_w < (int)w || tex_h < (int)h || tex_fmt != sdl_fmt()) {
+				if (tex) SDL_DestroyTexture(tex);
+				tex_w = w > 0 ? (int)(w > geom.max_width ? w : geom.max_width) : 1;
+				tex_h = (int)(h > geom.max_height ? h : geom.max_height);
+				tex_fmt = sdl_fmt(); layout_dirty = 1;
+				tex = SDL_CreateTexture(ren, tex_fmt, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
+				if (!tex) { fprintf(stderr, "gallium: texture: %s\n", SDL_GetError()); quit = 1; return; }
+				apply_scale();
+			}
+			SDL_Rect r = { 0, 0, (int)w, (int)h };
+			SDL_UpdateTexture(tex, &r, data, (int)pitch);
+			fw = w; fh = h;
 		}
-		SDL_Rect r = { 0, 0, (int)w, (int)h };
-		SDL_UpdateTexture(tex, &r, data, (int)pitch);
-		fw = w; fh = h;
 	}
 	present();                                        /* data == NULL: the core repeats the last frame */
 }
@@ -646,6 +1132,7 @@ static void palette(void)
 static void fillr(int x, int y, int w, int h, Rgb c, int a)
 {
 	SDL_Rect r = { x, y, w, h };
+	if (use_gl) { gl_rect(x, y, w, h, c.r, c.g, c.b, (Uint8)a); return; }
 	SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)a);
 	SDL_RenderFillRect(ren, &r);
 }
@@ -677,21 +1164,37 @@ static void text(int x, int y, const char *str, int S, Rgb c, int bold)      /* 
 }
 
 enum { MI_RESUME, MI_RESTART, MI_SHADER, MI_QUIT, MI_N };
-static const char *const shname[3] = { "None", "Smooth", "Scanlines" };
+
+static void shader_next(void)                         /* the menu's Shader item: next entry that works (None always does) */
+{
+	for (int i = shader, tries = 0; tries < nsh; tries++) {
+		i = (i + 1) % nsh;
+		if (!use_gl || gl_build(i)) { shader = i; break; }
+	}
+	apply_scale();
+}
 
 static void draw_menu(int sel)
 {
 	int ow, oh, S, pw, m;
 	char label[MI_N][32], title[24];
+	size_t room;
 	snprintf(label[MI_RESUME], 32, "Resume"); snprintf(label[MI_RESTART], 32, "Restart");
-	snprintf(label[MI_SHADER], 32, "Shader: %s", shname[shader]); snprintf(label[MI_QUIT], 32, "Quit");
+	snprintf(label[MI_SHADER], 32, "Shader: %s", sh[shader].disp); snprintf(label[MI_QUIT], 32, "Quit");
 	snprintf(title, sizeof(title), "%.19s", rombase);
-	SDL_GetRendererOutputSize(ren, &ow, &oh);
+	out_size(&ow, &oh);
 	S = oh / 240 > 0 ? oh / 240 : 1;
 	pw = 132 * S; m = 8 * S;
-	SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-	SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-	SDL_RenderClear(ren);
+	room = (size_t)((pw - 2 * m - 8 * S) / (PXF_ADV * S));       /* characters that fit in a row */
+	if (strlen(label[MI_SHADER]) > room) {            /* a long name: drop the "Shader: " prefix, then cut with ".." */
+		snprintf(label[MI_SHADER], 32, "%s", sh[shader].disp);
+		if (strlen(label[MI_SHADER]) > room && room > 2) strcpy(label[MI_SHADER] + room - 2, "..");
+	}
+	if (!use_gl) {
+		SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+		SDL_RenderClear(ren);
+	}
 	draw_game();
 	fillr(0, 0, ow, oh, K_BLACK, 150);                /* dim the paused game */
 	fillr(pw, 0, 2 * S, oh, K_BLACK, 120);
@@ -706,7 +1209,7 @@ static void draw_menu(int sel)
 		text(m + 4 * S, y + 6 * S, label[i], S, i == sel ? K_WHITE : K_DIM, i == sel);
 	}
 	text(m, (240 - 8 - 11) * S, "A Select  B Back", S, K_DIM, 0);
-	SDL_RenderPresent(ren);
+	flip();
 }
 
 static void menu_run(void)                            /* modal: returns when the game should carry on (or quit is set) */
@@ -733,7 +1236,7 @@ static void menu_run(void)                            /* modal: returns when the
 			armed = 0;
 			switch (sel) {
 			case MI_RESTART: c_reset(); done = 1; break;
-			case MI_SHADER: shader = (shader + 1) % 3; apply_scale(); break;
+			case MI_SHADER: shader_next(); break;
 			case MI_QUIT: quit = 1; break;
 			default: done = 1;
 			}
@@ -763,6 +1266,7 @@ int main(int argc, char **argv)
 	cpath = argv[1]; rpath = argv[2];
 	env_dir(&sysdir, "GALLIUM_SYSTEM_DIR"); env_dir(&savedir, "GALLIUM_SAVE_DIR"); env_dir(&optdir, "GALLIUM_OPTIONS_DIR");
 	env_dir(&themefile, "GALLIUM_COLORSCHEME"); env_dir(&volfile, "GALLIUM_VOLUME_FILE"); env_dir(&mapfile, "GALLIUM_INPUTMAP");
+	env_dir(&shaderfile, "GALLIUM_SHADER_FILE"); env_dir(&shaderdirs, "GALLIUM_SHADER_DIRS"); env_dir(&dumppath, "GALLIUM_DUMP");
 	verbose = getenv("GALLIUM_VERBOSE") != NULL;
 	if ((fr = getenv("GALLIUM_FRAMES"))) maxframes = atol(fr);
 
@@ -777,7 +1281,7 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
 	if (!load_core(cpath)) return RC_CANT;
 	if (c_api_version() != RETRO_API_VERSION) { fprintf(stderr, "gallium: core API version %u\n", c_api_version()); return RC_CANT; }
-	load_user_options(); load_inputmap(); read_volume();
+	load_user_options(); load_inputmap(); read_volume(); sh_init();
 
 	c_set_environment(env_cb);
 	c_init();
@@ -803,14 +1307,24 @@ int main(int argc, char **argv)
 	arate = (int)(av.timing.sample_rate > 8000 ? av.timing.sample_rate : 44100);
 
 	if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0) { fprintf(stderr, "gallium: SDL_Init: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
-	if (getenv("GALLIUM_WINDOW")) win = SDL_CreateWindow("Gallium", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_RESIZABLE);
-	else if (!(win = SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_OPENGL)))
-		win = SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);   /* no GL (software or dummy video) */
-	if (!win) { fprintf(stderr, "gallium: window: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
-	SDL_ShowCursor(SDL_DISABLE);
-	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-	if (!(ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED)) && !(ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE))) {
-		fprintf(stderr, "gallium: renderer: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload;
+	/* Shader files on the card (or built in) and a GL ES 2 context: our own GL path. Anything else: the SDL renderer. */
+	if (nsh > SH_BUILTIN && !(getenv("GALLIUM_GL") && !strcmp(getenv("GALLIUM_GL"), "0")))
+		use_gl = gl_open(getenv("GALLIUM_WINDOW") != NULL);
+	if (use_gl) {
+		if (shader >= SH_BUILTIN && !gl_build(shader)) shader = 0;       /* the chosen shader does not compile: run without */
+		SDL_ShowCursor(SDL_DISABLE);
+	} else {
+		if (shader >= SH_BUILTIN) { fprintf(stderr, "gallium: shader '%s' needs OpenGL ES, running without it\n", sh[shader].name); shader = 0; }
+		nsh = SH_BUILTIN;                             /* the menu offers None / Smooth / Scanlines only */
+		if (getenv("GALLIUM_WINDOW")) win = SDL_CreateWindow("Gallium", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480, SDL_WINDOW_RESIZABLE);
+		else if (!(win = SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_OPENGL)))
+			win = SDL_CreateWindow("Gallium", 0, 0, 0, 0, SDL_WINDOW_FULLSCREEN_DESKTOP);   /* no GL (software or dummy video) */
+		if (!win) { fprintf(stderr, "gallium: window: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload; }
+		SDL_ShowCursor(SDL_DISABLE);
+		SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+		if (!(ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED)) && !(ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE))) {
+			fprintf(stderr, "gallium: renderer: %s\n", SDL_GetError()); rc = RC_FAIL; goto unload;
+		}
 	}
 	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
 		SDL_AudioSpec want, have;
@@ -820,13 +1334,15 @@ int main(int argc, char **argv)
 	}
 	open_pads();
 	sram_load();
-	fprintf(stderr, "gallium: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s)\n", coreid, geom.base_width, geom.base_height, av.timing.fps, arate, nev);
+	fprintf(stderr, "gallium: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s), video: %s, shader: %s\n", coreid, geom.base_width, geom.base_height,
+		av.timing.fps, arate, nev, use_gl ? "GL ES 2" : "SDL renderer", sh[shader].disp);
 
 	setpriority(PRIO_PROCESS, 0, -8);                 /* best effort (needs root); the core is the only thing that matters */
 	freq = SDL_GetPerformanceFrequency();
 	while (!quit) {
 		int behind = 0;
 		if (menu_req) { menu_run(); next = 0; skips = 0; avenable = 3; continue; }
+		dump_now = use_gl && dumppath && maxframes && frame + 1 >= maxframes;
 		c_run();
 		audio_flush();
 		frame++;
@@ -863,10 +1379,11 @@ out:
 	c_deinit();
 	if (adev) SDL_CloseAudioDevice(adev);
 	if (tex) SDL_DestroyTexture(tex);
+	if (use_gl) gl_close();
 	if (ren) SDL_DestroyRenderer(ren);
 	if (win) SDL_DestroyWindow(win);
 	SDL_Quit();
 	for (int i = 0; i < nev; i++) close(evfd[i]);
-	free(rom); free(sram_copy); free(wbuf);
+	free(rom); free(sram_copy); free(wbuf); free(stage);
 	return rc;
 }
