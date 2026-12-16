@@ -1,7 +1,8 @@
 /* A tiny libretro core for tests: draws a moving gradient, plays silence, keeps 8 bytes of SRAM.
  *   sram[0] = frames run (mod 256)   sram[1] = index of the "dummy_color" option (red|green|blue)
  *   sram[2] = RetroPad bits seen on the last frame (UP/DOWN/LEFT/RIGHT/A/B as bits 0-5)
- * DUMMY_HW=1 makes it ask for a hardware renderer, as a GL core would. */
+ * DUMMY_HW=1 makes it ask for a hardware renderer, as a GL core would.
+ * DUMMY_FMT=565 / 1555 draws the same red gradient in RGB565 / 0RGB1555 instead of XRGB8888; DUMMY_PITCH=1 pads every row. */
 #include <stdlib.h>
 #include <string.h>
 #include "libretro.h"
@@ -14,6 +15,8 @@ static retro_input_state_t state_in;
 static unsigned char sram[8];
 static unsigned frame;
 static unsigned fb[160 * 144];
+static unsigned short fb16[(160 + 16) * 144];
+static int fmt16, pad16;       /* 0 = XRGB8888, 565, 1555 */
 
 unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 void retro_set_environment(retro_environment_t e)
@@ -44,7 +47,11 @@ void retro_reset(void) { frame = 0; }
 bool retro_load_game(const struct retro_game_info *g)
 {
 	enum retro_pixel_format f = RETRO_PIXEL_FORMAT_XRGB8888;
+	const char *fm = getenv("DUMMY_FMT");
 	if (!g || !g->data || g->size < 4) return false;
+	if (fm && !strcmp(fm, "565")) { fmt16 = 565; f = RETRO_PIXEL_FORMAT_RGB565; }
+	if (fm && !strcmp(fm, "1555")) { fmt16 = 1555; f = RETRO_PIXEL_FORMAT_0RGB1555; }
+	pad16 = getenv("DUMMY_PITCH") != NULL;
 	if (getenv("DUMMY_HW")) {
 		struct retro_hw_render_callback hw; memset(&hw, 0, sizeof(hw)); hw.context_type = RETRO_HW_CONTEXT_OPENGLES2;
 		if (!env(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) return false;
@@ -70,9 +77,13 @@ void retro_run(void)
 	for (unsigned y = 0; y < 144; y++)
 		for (unsigned x = 0; x < 160; x++) {
 			unsigned c = (x + frame) & 255;
-			fb[y * 160 + x] = sram[1] == 0 ? c << 16 : sram[1] == 1 ? c << 8 : c;
+			if (fmt16) {      /* the same gradient in 5 bits, red channel only (the colour option is ignored here) */
+				unsigned r5 = c >> 3;
+				fb16[y * (160 + (pad16 ? 16 : 0)) + x] = (unsigned short)(fmt16 == 565 ? r5 << 11 : r5 << 10);
+			} else fb[y * 160 + x] = sram[1] == 0 ? c << 16 : sram[1] == 1 ? c << 8 : c;
 		}
-	video(fb, 160, 144, 160 * 4);
+	if (fmt16) video(fb16, 160, 144, (160 + (pad16 ? 16 : 0)) * 2);
+	else video(fb, 160, 144, 160 * 4);
 	audio(silence, 735);
 }
 size_t retro_serialize_size(void) { return 0; }
