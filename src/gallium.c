@@ -785,8 +785,28 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 				if (!tex) { fprintf(stderr, "gallium: texture: %s\n", SDL_GetError()); quit = 1; return; }
 				apply_scale();
 			}
-			SDL_Rect r = { 0, 0, (int)w, (int)h };
-			SDL_UpdateTexture(tex, &r, data, (int)pitch);
+			/* Update streaming texture memory directly. This avoids SDL_UpdateTexture's
+			 * extra staging path on some embedded drivers. Core frames may have padded
+			 * rows, so copy only the visible pixel bytes. */
+			{
+				void *pixels = NULL;
+				int locked_pitch = 0;
+				const size_t row_bytes = (size_t)w * (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4u : 2u);
+				int locked = SDL_LockTexture(tex, NULL, &pixels, &locked_pitch) == 0;
+				if (locked && pixels && locked_pitch >= (int)row_bytes) {
+					if ((size_t)locked_pitch == row_bytes && pitch == row_bytes)
+						memcpy(pixels, data, row_bytes * h);
+					else
+						for (unsigned y = 0; y < h; y++)
+							memcpy((unsigned char *)pixels + (size_t)y * locked_pitch,
+							       (const unsigned char *)data + (size_t)y * pitch, row_bytes);
+					SDL_UnlockTexture(tex);
+				} else {
+					if (locked) SDL_UnlockTexture(tex);
+					SDL_Rect r = { 0, 0, (int)w, (int)h };
+					SDL_UpdateTexture(tex, &r, data, (int)pitch);
+				}
+			}
 			fw = w; fh = h;
 		}
 	}

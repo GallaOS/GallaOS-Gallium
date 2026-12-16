@@ -19,6 +19,10 @@ Not in Gallium: overlays, save states, cheats, netplay, rewind. Cores that need 
 and zipped content for cores that want a plain file, make it exit with status **3**; `galla-session` then starts the same
 game in RetroArch, so leaving Gallium selected is safe.
 
+## Performance
+
+The SDL streaming-texture path locks the texture and copies only visible row bytes, including support for cores that return padded frame pitches. It falls back to `SDL_UpdateTexture` if the renderer cannot provide a usable lock. This reduces avoidable upload overhead on embedded SDL drivers without changing core frame formats or scaling.
+
 ## Shaders
 
 Gallium runs the same single-pass `.glsl` shaders as GallaOS' RetroArch setup: one file with a `VERTEX` and a `FRAGMENT`
