@@ -165,6 +165,7 @@ static const char *volfile = "/mnt/ROMS/galla/volume", *mapfile = "/mnt/ROMS/gal
 static const char *shaderfile = "/mnt/ROMS/galla/shader", *shaderdirs = "/usr/share/galla/shaders:/mnt/ROMS/galla/shaders";
 static char coreid[96], rombase[256], srampath[512];
 static volatile sig_atomic_t quit;
+static int hw_requested;                          /* core asked for a GL context: it needs RetroArch */
 static int verbose, avenable = 3;                    /* avenable: bit0 video, bit1 audio (cleared video bit = frameskip) */
 
 /* ------------------------------------------------------------------ the core */
@@ -1054,7 +1055,7 @@ static bool env_cb(unsigned cmd, void *data)
 		const struct retro_system_av_info *i = data;
 		geom = i->geometry; timing = i->timing; timing_dirty = 1;
 		return true; }
-	case RETRO_ENVIRONMENT_SET_HW_RENDER: return false;   /* no GL context here: such cores fall back to RetroArch */
+	case RETRO_ENVIRONMENT_SET_HW_RENDER: hw_requested = 1; return false;   /* no GL context here: such cores fall back to RetroArch */
 	case RETRO_ENVIRONMENT_SHUTDOWN: quit = 1; return true;
 	case RETRO_ENVIRONMENT_SET_ROTATION:
 	case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
@@ -1504,6 +1505,10 @@ int main(int argc, char **argv)
 		gi.data = rom; gi.size = sz;
 	}
 	if (!c_load_game(&gi)) { fprintf(stderr, "gallium: %s did not load the content\n", coreid); rc = RC_CANT; goto out; }
+	if (hw_requested) {                               /* e.g. Dolphin: it asked for GL, was refused and would run its software renderer (~8 fps) */
+		fprintf(stderr, "gallium: %s needs a hardware GL context, handing over to RetroArch\n", coreid);
+		c_unload_game(); rc = RC_CANT; goto out;
+	}
 	memset(&av, 0, sizeof(av)); c_get_system_av_info(&av);
 	geom = av.geometry;
 	if (av.timing.fps < 10 || av.timing.fps > 240) av.timing.fps = 60;
