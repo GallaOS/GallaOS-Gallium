@@ -44,7 +44,9 @@ stage picked by `#if defined(VERTEX)` / `#elif defined(FRAGMENT)`, GLSL ES 1.00,
   without it; the menu skips it. With no GL ES 2 context (software or dummy video), or `GALLIUM_GL=0`, Gallium uses the SDL
   renderer, where the menu offers None, Smooth and Scanlines only.
 
-Hardware-rendered cores still go to RetroArch (status 3): Gallium only shades the frames a software core hands it.
+Hardware-rendered cores that ask for OpenGL ES 2.0 to 3.1 (e.g. Dolphin) run in Gallium: the core renders into an FBO that Gallium
+shows through the same shader / menu / HUD path, on the GPU. Cores that need desktop OpenGL, Vulkan or GLES above 3.1, or a
+device without a usable GL ES context, still exit with status 3 and go to RetroArch.
 
 ## Build / test on a PC
 
