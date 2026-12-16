@@ -26,6 +26,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <math.h>
+#include "mustard-pixel.h"                      /* the launcher's pixel font, for the in-game menu */
 #include <unistd.h>
 #include "libretro.h"
 
@@ -33,7 +35,7 @@
 #define RC_CANT 3
 
 static const char *sysdir = "/mnt/ROMS/bios", *savedir = "/mnt/ROMS/galla/saves", *optdir = "/mnt/ROMS/galla/core-options";
-static const char *volfile = "/mnt/ROMS/galla/volume", *mapfile = "/mnt/ROMS/galla/inputmap";
+static const char *volfile = "/mnt/ROMS/galla/volume", *mapfile = "/mnt/ROMS/galla/inputmap", *themefile = "/mnt/ROMS/galla/colorscheme";
 static char coreid[96], rombase[256], srampath[512];
 static volatile sig_atomic_t quit;
 static int verbose, avenable = 3;                    /* avenable: bit0 video, bit1 audio (cleared video bit = frameskip) */
@@ -43,7 +45,7 @@ static void *core;
 #define FN(n) static __typeof__(retro_##n) *c_##n
 FN(init); FN(deinit); FN(run); FN(api_version); FN(get_system_info); FN(get_system_av_info); FN(set_environment);
 FN(set_video_refresh); FN(set_audio_sample); FN(set_audio_sample_batch); FN(set_input_poll); FN(set_input_state);
-FN(load_game); FN(unload_game); FN(get_memory_data); FN(get_memory_size);
+FN(load_game); FN(unload_game); FN(reset); FN(get_memory_data); FN(get_memory_size);
 
 static int load_core(const char *path)
 {
@@ -51,7 +53,7 @@ static int load_core(const char *path)
 #define L(n) if (!(c_##n = dlsym(core, "retro_" #n))) { fprintf(stderr, "relish: core has no retro_" #n "\n"); return 0; }
 	L(init) L(deinit) L(run) L(api_version) L(get_system_info) L(get_system_av_info) L(set_environment)
 	L(set_video_refresh) L(set_audio_sample) L(set_audio_sample_batch) L(set_input_poll) L(set_input_state)
-	L(load_game) L(unload_game) L(get_memory_data) L(get_memory_size)
+	L(load_game) L(unload_game) L(reset) L(get_memory_data) L(get_memory_size)
 	return 1;
 }
 
@@ -125,12 +127,13 @@ static Uint32 sdl_fmt(void)
 	       pixfmt == RETRO_PIXEL_FORMAT_RGB565 ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB555;
 }
 
+static int shader;                                    /* in-game menu "Shader": 0 none, 1 smooth, 2 scanlines */
 static SDL_Rect dst;                                  /* cached letterbox; recomputed only when something changed */
 static int layout_dirty = 1, clears;
 static unsigned lay_w, lay_h;
 static float lay_a;
 
-static void present(void)
+static void draw_game(void)                            /* the game frame, without presenting (the menu draws over it) */
 {
 	SDL_Rect src = { 0, 0, (int)fw, (int)fh };
 	if (!tex || !fw || !fh) return;
@@ -146,6 +149,29 @@ static void present(void)
 	}
 	if (clears > 0) { SDL_RenderClear(ren); clears--; }
 	SDL_RenderCopy(ren, tex, &src, &dst);
+	if (shader == 2 && fh <= 1200 && dst.h >= (int)fh * 2) {      /* scanlines: a dark band on the lower part of each source row */
+		static SDL_Rect sl[1200];
+		for (unsigned y = 0; y < fh; y++) {
+			int y0 = dst.y + (int)((long)y * dst.h / fh), y1 = dst.y + (int)((long)(y + 1) * dst.h / fh), th = (y1 - y0 + 1) / 3;
+			sl[y] = (SDL_Rect){ dst.x, y1 - th, dst.w, th };
+		}
+		SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+		SDL_SetRenderDrawColor(ren, 0, 0, 0, 110);
+		SDL_RenderFillRects(ren, sl, (int)fh);
+	}
+}
+
+static void apply_scale(void)                         /* "smooth" = linear scaling of the same texture */
+{
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+	if (tex) SDL_SetTextureScaleMode(tex, shader == 1 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+#endif
+}
+
+static void present(void)
+{
+	if (!tex || !fw || !fh) return;
+	draw_game();
 	SDL_RenderPresent(ren);
 }
 
@@ -159,6 +185,7 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 			tex_fmt = sdl_fmt(); layout_dirty = 1;
 			tex = SDL_CreateTexture(ren, tex_fmt, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
 			if (!tex) { fprintf(stderr, "relish: texture: %s\n", SDL_GetError()); quit = 1; return; }
+			apply_scale();
 		}
 		SDL_Rect r = { 0, 0, (int)w, (int)h };
 		SDL_UpdateTexture(tex, &r, data, (int)pitch);
@@ -215,7 +242,9 @@ static int kmap[B_N] = { 544, 545, 546, 547, 305, 304, 307, 308, 310, 311, 312, 
 static int evfd[16], nev, amin[16][2], amax[16][2];
 static unsigned char held[768];
 static int hatx, haty, stick[2];
-static unsigned padmask;
+static unsigned padmask, pm;
+static int menu_prev, menu_chord;
+static volatile int menu_req;                         /* set by a tap of Menu (press and release with nothing else pressed between) */
 
 static void load_inputmap(void)                       /* "name=code" lines; only a complete map counts, like the launcher */
 {
@@ -309,7 +338,14 @@ static void input_poll_cb(void)
 	if (k[SDL_SCANCODE_RETURN]) m |= 1u << RETRO_DEVICE_ID_JOYPAD_START;
 	if (k[SDL_SCANCODE_RSHIFT]) m |= 1u << RETRO_DEVICE_ID_JOYPAD_SELECT;
 	padmask = m;
-	if (kmap[B_MNU] >= 0 && kmap[B_MNU] < (int)sizeof(held) && held[kmap[B_MNU]] && (m & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT))) quit = 1;
+	{
+		int mh = (kmap[B_MNU] >= 0 && kmap[B_MNU] < (int)sizeof(held) && held[kmap[B_MNU]]) || k[SDL_SCANCODE_TAB];
+		if (mh && !menu_prev) menu_chord = 0;
+		if (mh && (m & ~pm)) menu_chord = 1;          /* Menu + another button is a chord: Menu+Select quits, no menu */
+		if (!mh && menu_prev && !menu_chord) menu_req = 1;
+		menu_prev = mh; pm = m;
+		if (mh && (m & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT))) quit = 1;
+	}
 }
 
 static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id)
@@ -438,6 +474,161 @@ static void sram_save(int sync)                       /* only when it changed; t
 	if (sync || !(wthr = SDL_CreateThread(sram_write, "sramwrite", NULL))) sram_write(NULL);
 }
 
+/* ------------------------------------------------------------------ in-game menu */
+/* A tap of Menu pauses the game and slides a panel in from the left: Resume / Restart / Shader / Quit. D-pad Up/Down
+ * moves, A or Start picks, B or Menu again resumes. A/Start/B act on release so the game never sees the press that
+ * picked Resume. Drawn with the launcher's pixel font on a 240x240 logical canvas scaled by whole numbers, in the
+ * launcher's saved colour scheme (ROMS:/galla/colorscheme). */
+typedef struct { Uint8 r, g, b; } Rgb;
+static const struct { const char *name; int hue; float sat; } THEMES[] = {
+	{ "Crimson", 0, 1.f },   { "Orange", 28, 1.f },  { "Gold", 48, 1.f },
+	{ "Green", 135, .85f },  { "Teal", 182, .9f },   { "Blue", 223, .9f },
+	{ "Purple", 275, .85f }, { "Pink", 330, .85f },  { "Mono", 0, 0.f },
+};
+#define NTHEME ((int)(sizeof(THEMES) / sizeof(*THEMES)))
+static int theme;
+static Rgb K_BLACK, K_SHADE, K_WHITE, K_DIM, K_RED, K_REDL, K_REDM;
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static Rgb tint(Rgb c)                                /* the same hue turn Mustard uses, keeping each colour's brightness */
+{
+	float r = c.r, g = c.g, b = c.b, v[3];
+	float hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b)), d = hi - lo;
+	float h = d <= 0 ? 0 : hi == r ? 60 * (g - b) / d : hi == g ? 120 + 60 * (b - r) / d : 240 + 60 * (r - g) / d;
+	float want = .299f * r + .587f * g + .114f * b, got;
+	if (!theme) return c;
+	h = fmodf(h + THEMES[theme].hue + 720, 360);
+	d *= THEMES[theme].sat;
+	for (int i = 0; i < 3; i++) {
+		float k = fmodf((i == 0 ? 5 : i == 1 ? 3 : 1) + h / 60, 6);
+		v[i] = hi - d * clampf(fminf(k, 4 - k), 0, 1);
+	}
+	got = .299f * v[0] + .587f * v[1] + .114f * v[2];
+	for (int i = 0; i < 3; i++) {
+		if (got > want) v[i] *= want / got;
+		else if (got < 255) v[i] += (255 - v[i]) * (want - got) / (255 - got);
+	}
+	return (Rgb){ (Uint8)(v[0] + .5f), (Uint8)(v[1] + .5f), (Uint8)(v[2] + .5f) };
+}
+
+static void palette(void)
+{
+	char v[32] = "";
+	FILE *f = fopen(themefile, "r");
+	theme = 0;
+	if (f) {
+		if (fgets(v, sizeof(v), f)) {
+			v[strcspn(v, "\r\n")] = 0;
+			for (int i = 0; i < NTHEME; i++) if (!strcasecmp(v, THEMES[i].name)) theme = i;
+		}
+		fclose(f);
+	}
+	K_BLACK = tint((Rgb){ 8, 0, 3 });       K_SHADE = tint((Rgb){ 24, 0, 6 });
+	K_WHITE = tint((Rgb){ 255, 244, 244 }); K_DIM   = tint((Rgb){ 216, 168, 172 });
+	K_RED   = tint((Rgb){ 232, 40, 52 });   K_REDL  = tint((Rgb){ 255, 112, 120 });
+	K_REDM  = tint((Rgb){ 150, 18, 32 });
+}
+
+static void fillr(int x, int y, int w, int h, Rgb c, int a)
+{
+	SDL_Rect r = { x, y, w, h };
+	SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, (Uint8)a);
+	SDL_RenderFillRect(ren, &r);
+}
+
+static void glyph(int x, int y, int g, int S, Rgb c)
+{
+	for (int r = 0; r < PXF_H; r++) {
+		unsigned bits = px_font[g][r];
+		for (int col = 0; col < PXF_W; ) {
+			int run = 1;
+			if (!((bits >> (PXF_W - 1 - col)) & 1)) { col++; continue; }
+			while (col + run < PXF_W && ((bits >> (PXF_W - 1 - col - run)) & 1)) run++;
+			fillr(x + col * S, y + r * S, run * S, S, c, 255);
+			col += run;
+		}
+	}
+}
+
+static void text(int x, int y, const char *str, int S, Rgb c, int bold)      /* 1px drop shadow, optional bold smear */
+{
+	for (int pass = 0; pass < 2; pass++)
+		for (const char *p = str; *p; p++) {
+			int g = (unsigned char)*p, px = x + (int)(p - str) * PXF_ADV * S;
+			if (g < 32 || g > 126) g = '?';
+			g -= 32;
+			if (!pass) { glyph(px + S, y + S, g, S, K_BLACK); if (bold && !PXF_NOSMEAR(g)) glyph(px + 2 * S, y + S, g, S, K_BLACK); }
+			else { glyph(px, y, g, S, c); if (bold && !PXF_NOSMEAR(g)) glyph(px + S, y, g, S, c); }
+		}
+}
+
+enum { MI_RESUME, MI_RESTART, MI_SHADER, MI_QUIT, MI_N };
+static const char *const shname[3] = { "None", "Smooth", "Scanlines" };
+
+static void draw_menu(int sel)
+{
+	int ow, oh, S, pw, m;
+	char label[MI_N][32], title[24];
+	snprintf(label[MI_RESUME], 32, "Resume"); snprintf(label[MI_RESTART], 32, "Restart");
+	snprintf(label[MI_SHADER], 32, "Shader: %s", shname[shader]); snprintf(label[MI_QUIT], 32, "Quit");
+	snprintf(title, sizeof(title), "%.19s", rombase);
+	SDL_GetRendererOutputSize(ren, &ow, &oh);
+	S = oh / 240 > 0 ? oh / 240 : 1;
+	pw = 132 * S; m = 8 * S;
+	SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+	SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+	SDL_RenderClear(ren);
+	draw_game();
+	fillr(0, 0, ow, oh, K_BLACK, 150);                /* dim the paused game */
+	fillr(pw, 0, 2 * S, oh, K_BLACK, 120);
+	fillr(0, 0, pw, oh, K_SHADE, 245);
+	fillr(pw - S, 0, S, oh, K_REDM, 255);
+	text(m, 10 * S, title, S, K_WHITE, 1);
+	fillr(m, 30 * S, pw - 2 * m, S, K_REDM, 255);
+	for (int i = 0; i < MI_N; i++) {
+		int y = (40 + i * 24) * S;
+		if (i == sel) { fillr(m, y, pw - 2 * m, 22 * S, K_REDL, 255); fillr(m + S, y + S, pw - 2 * m - 2 * S, 20 * S, K_RED, 255); }
+		else if (i & 1) fillr(m, y, pw - 2 * m, 22 * S, K_BLACK, 90);
+		text(m + 4 * S, y + 6 * S, label[i], S, i == sel ? K_WHITE : K_DIM, i == sel);
+	}
+	text(m, (240 - 8 - 11) * S, "A Select  B Back", S, K_DIM, 0);
+	SDL_RenderPresent(ren);
+}
+
+static void menu_run(void)                            /* modal: returns when the game should carry on (or quit is set) */
+{
+	const unsigned UP = 1u << RETRO_DEVICE_ID_JOYPAD_UP, DN = 1u << RETRO_DEVICE_ID_JOYPAD_DOWN,
+		A = (1u << RETRO_DEVICE_ID_JOYPAD_A) | (1u << RETRO_DEVICE_ID_JOYPAD_START), B = 1u << RETRO_DEVICE_ID_JOYPAD_B;
+	unsigned last = padmask;                          /* buttons already held when it opened do nothing until released and pressed again */
+	int sel = MI_RESUME, armed = 0, done = 0;
+	palette();
+	sram_save(0);                                     /* a good moment to flush the save */
+	if (adev) SDL_ClearQueuedAudio(adev);
+	an = 0; menu_req = 0;
+	while (!quit && !done) {
+		unsigned m, press, rel;
+		draw_menu(sel);
+		SDL_Delay(16);
+		input_poll_cb();
+		m = padmask; press = m & ~last; rel = last & ~m; last = m;
+		if (menu_req) { menu_req = 0; break; }         /* Menu again */
+		if ((press & UP) && sel > 0) sel--;
+		if ((press & DN) && sel < MI_N - 1) sel++;
+		if (press & A) armed = 1; else if (press & B) armed = 2;
+		if (armed == 1 && (rel & A)) {
+			armed = 0;
+			switch (sel) {
+			case MI_RESTART: c_reset(); done = 1; break;
+			case MI_SHADER: shader = (shader + 1) % 3; apply_scale(); break;
+			case MI_QUIT: quit = 1; break;
+			default: done = 1;
+			}
+		} else if (armed == 2 && (rel & B)) done = 1;
+	}
+	layout_dirty = 1;                                 /* repaint the black bars under where the panel was */
+}
+
 /* ------------------------------------------------------------------ main */
 static void on_signal(int s) { (void)s; quit = 1; }
 
@@ -458,7 +649,7 @@ int main(int argc, char **argv)
 	if (argc < 3) { fprintf(stderr, "usage: relish <core_libretro.so> <content>\n"); return RC_FAIL; }
 	cpath = argv[1]; rpath = argv[2];
 	env_dir(&sysdir, "RELISH_SYSTEM_DIR"); env_dir(&savedir, "RELISH_SAVE_DIR"); env_dir(&optdir, "RELISH_OPTIONS_DIR");
-	env_dir(&volfile, "RELISH_VOLUME_FILE"); env_dir(&mapfile, "RELISH_INPUTMAP");
+	env_dir(&themefile, "RELISH_COLORSCHEME"); env_dir(&volfile, "RELISH_VOLUME_FILE"); env_dir(&mapfile, "RELISH_INPUTMAP");
 	verbose = getenv("RELISH_VERBOSE") != NULL;
 	if ((fr = getenv("RELISH_FRAMES"))) maxframes = atol(fr);
 
@@ -522,6 +713,7 @@ int main(int argc, char **argv)
 	freq = SDL_GetPerformanceFrequency();
 	while (!quit) {
 		int behind = 0;
+		if (menu_req) { menu_run(); next = 0; skips = 0; avenable = 3; continue; }
 		c_run();
 		audio_flush();
 		frame++;
