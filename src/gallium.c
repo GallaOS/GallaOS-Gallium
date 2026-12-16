@@ -4,7 +4,7 @@
  *   gallium <core_libretro.so> <content file>
  *
  * Loads the core, runs it with SDL2 video/audio and evdev input (the button map is ROMS:/galla/inputmap, the same
- * file Mustard and RetroArch use), and gives it its saves (SRAM) and options (ROMS:/galla/core-options/<core>.cfg).
+ * file Xenon and RetroArch use), and gives it its saves (SRAM) and options (ROMS:/galla/core-options/<core>.cfg).
  * Menu + Select quits. No menus, no overlays, no shaders: that is the point.
  *
  * Exit status: 0 = ended normally, 1 = error, 3 = this core/content cannot run here (hardware-rendered core, zipped
@@ -31,7 +31,7 @@
 #include <unistd.h>
 #include "libretro.h"
 
-/* the launcher's 5x9 pixel font (from GallaOS mustard-ui), embedded so Gallium stays one C file; ASCII 32..126 only */
+/* the launcher's 5x9 pixel font (from GallaOS xenon-ui), embedded so Gallium stays one C file; ASCII 32..126 only */
 #define PXF_W 5
 #define PXF_H 9
 #define PXF_ADV 6
@@ -604,7 +604,7 @@ static Rgb K_BLACK, K_SHADE, K_WHITE, K_DIM, K_RED, K_REDL, K_REDM;
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static Rgb tint(Rgb c)                                /* the same hue turn Mustard uses, keeping each colour's brightness */
+static Rgb tint(Rgb c)                                /* the same hue turn Xenon uses, keeping each colour's brightness */
 {
 	float r = c.r, g = c.g, b = c.b, v[3];
 	float hi = fmaxf(r, fmaxf(g, b)), lo = fminf(r, fminf(g, b)), d = hi - lo;
