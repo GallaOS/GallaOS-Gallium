@@ -1217,41 +1217,117 @@ static void shader_next(void)                         /* the menu's Shader item:
 	apply_scale();
 }
 
+
+#define MENU_LOGICAL 240
+#define MENU_PANEL_W 132
+#define MENU_MARGIN 8
+#define MENU_ROW_H 24
+#define MENU_LIST_Y 40
+#define MENU_FOOT_Y (MENU_LOGICAL - MENU_MARGIN - 11)
+
+static void menu_rect(int x, int y, int w, int h, Rgb c, int a, int S)
+{
+	fillr(x * S, y * S, w * S, h * S, c, a);
+}
+static void menu_text_center(int x, int y, const char *str, int S, Rgb c, int bold)
+{
+	int width = (int)strlen(str) * (PXF_ADV + (bold ? 1 : 0)) * S - (str[0] ? S : 0);
+	text(x * S - width / 2, y * S, str, S, c, bold);
+}
+static void menu_pbox(int x, int y, int w, int h, Rgb fill, Rgb border, int S)
+{
+	menu_rect(x + 1, y, w - 2, h, border, 255, S);
+	menu_rect(x, y + 1, w, h - 2, border, 255, S);
+	menu_rect(x + 1, y + 1, w - 2, h - 2, fill, 255, S);
+}
+static void menu_backdrop(int S)
+{
+	static const Rgb ramp[6] = {
+		{ 6, 0, 2 }, { 24, 2, 7 }, { 46, 4, 12 },
+		{ 76, 8, 18 }, { 112, 12, 26 }, { 150, 18, 34 }
+	};
+	static const int bayer[4][4] = {
+		{ 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 }
+	};
+	unsigned seed = 0x2545F491u;
+	for (int y = 0; y < MENU_LOGICAL; y++) for (int x = 0; x < MENU_PANEL_W; x++) {
+		float f = 1.f - (x * .85f + y) / (MENU_LOGICAL * .85f + MENU_LOGICAL) * 1.55f;
+		float v = clampf(f, 0.f, 1.f) * 5.f;
+		int lv = (int)v;
+		if (lv < 5 && (v - lv) * 16.f > bayer[y & 3][x & 3] + .5f) lv++;
+		if ((x % 4) == 0 && (y % 4) == 0)
+			menu_rect(x, y, 4, 4, tint(ramp[lv]), 246, S);
+	}
+	for (int i = 0; i < 22; i++) {
+		int x, y, sz;
+		seed = seed * 1664525u + 1013904223u; x = (seed >> 8) % MENU_PANEL_W;
+		seed = seed * 1664525u + 1013904223u; y = (seed >> 8) % MENU_LOGICAL;
+		seed = seed * 1664525u + 1013904223u; sz = 1 + ((seed >> 8) % 5 == 0);
+		if (x < MENU_PANEL_W - 4)
+			menu_rect(x, y, sz, sz, i & 1 ? K_REDL : K_RED, sz > 1 ? 110 : 80, S);
+	}
+}
+static void menu_button(int x, int y, const char *g, int S)
+{
+	menu_rect(x + 1, y, 9, 11, K_WHITE, 255, S);
+	menu_rect(x, y + 1, 11, 9, K_WHITE, 255, S);
+	menu_rect(x + 1, y + 9, 9, 2, K_DIM, 255, S);
+	text((x + 3) * S, (y + 2) * S, g, S, K_REDM, 0);
+}
 static void draw_menu(int sel)
 {
-	int ow, oh, S, pw, m;
-	char label[MI_N][32], title[24];
-	size_t room;
-	snprintf(label[MI_RESUME], 32, "Resume"); snprintf(label[MI_RESTART], 32, "Restart");
-	snprintf(label[MI_SHADER], 32, "Shader: %s", sh[shader].disp); snprintf(label[MI_QUIT], 32, "Quit");
-	snprintf(title, sizeof(title), "%.19s", rombase);
+	int ow, oh, S;
+	char label[MI_N][48], game_title[48];
 	out_size(&ow, &oh);
-	S = oh / 240 > 0 ? oh / 240 : 1;
-	pw = 132 * S; m = 8 * S;
-	room = (size_t)((pw - 2 * m - 8 * S) / (PXF_ADV * S));       /* characters that fit in a row */
-	if (strlen(label[MI_SHADER]) > room) {            /* a long name: drop the "Shader: " prefix, then cut with ".." */
-		snprintf(label[MI_SHADER], 32, "%s", sh[shader].disp);
-		if (strlen(label[MI_SHADER]) > room && room > 2) strcpy(label[MI_SHADER] + room - 2, "..");
-	}
+	S = oh / MENU_LOGICAL > 0 ? oh / MENU_LOGICAL : 1;
+	snprintf(label[MI_RESUME], sizeof(label[MI_RESUME]), "Resume");
+	snprintf(label[MI_RESTART], sizeof(label[MI_RESTART]), "Restart");
+	snprintf(label[MI_SHADER], sizeof(label[MI_SHADER]), "Shader: %.30s", sh[shader].disp);
+	snprintf(label[MI_QUIT], sizeof(label[MI_QUIT]), "Quit");
+	snprintf(game_title, sizeof(game_title), "%.40s", rombase);
+
 	if (!use_gl) {
 		SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
 		SDL_RenderClear(ren);
 	}
 	draw_game();
-	fillr(0, 0, ow, oh, K_BLACK, 150);                /* dim the paused game */
-	fillr(pw, 0, 2 * S, oh, K_BLACK, 120);
-	fillr(0, 0, pw, oh, K_SHADE, 245);
-	fillr(pw - S, 0, S, oh, K_REDM, 255);
-	text(m, 10 * S, title, S, K_WHITE, 1);
-	fillr(m, 30 * S, pw - 2 * m, S, K_REDM, 255);
+	/* Match the Xenon / RetroArch panel: dimmed game, 132px left rail, dithered theme gradient,
+	 * ember flecks, one-pixel accent edge and the same 240x240 logical layout. */
+	menu_rect(0, 0, MENU_LOGICAL, MENU_LOGICAL, K_BLACK, 110, S);
+	menu_rect(MENU_PANEL_W, 0, 3, MENU_LOGICAL, K_BLACK, 120, S);
+	menu_backdrop(S);
+	menu_rect(MENU_PANEL_W - 2, 0, 1, MENU_LOGICAL, K_REDM, 255, S);
+	menu_rect(MENU_PANEL_W - 1, 0, 1, MENU_LOGICAL, K_BLACK, 255, S);
+
+	menu_text_center(MENU_PANEL_W / 2, 3, "Paused", S, K_WHITE, 1);
+	menu_rect(0, 19, MENU_PANEL_W, 1, K_REDM, 255, S);
+	menu_rect(0, 20, MENU_PANEL_W, 1, K_BLACK, 255, S);
+	/* Title line uses the same small, centered subtitle treatment as the generated RetroArch overlay. */
+	if (game_title[0]) menu_text_center(MENU_PANEL_W / 2, 27, game_title, S, K_DIM, 0);
+
 	for (int i = 0; i < MI_N; i++) {
-		int y = (40 + i * 24) * S;
-		if (i == sel) { fillr(m, y, pw - 2 * m, 22 * S, K_REDL, 255); fillr(m + S, y + S, pw - 2 * m - 2 * S, 20 * S, K_RED, 255); }
-		else if (i & 1) fillr(m, y, pw - 2 * m, 22 * S, K_BLACK, 90);
-		text(m + 4 * S, y + 6 * S, label[i], S, i == sel ? K_WHITE : K_DIM, i == sel);
+		int y = MENU_LIST_Y + i * MENU_ROW_H;
+		if (i != sel && (i & 1)) menu_rect(MENU_MARGIN, y, MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_REDD, 120, S);
 	}
-	text(m, (240 - 8 - 11) * S, "A Select  B Back", S, K_DIM, 0);
+	menu_rect(MENU_MARGIN + 2, MENU_LIST_Y + sel * MENU_ROW_H + 2,
+	          MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_BLACK, 110, S);
+	menu_pbox(MENU_MARGIN, MENU_LIST_Y + sel * MENU_ROW_H,
+	          MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_RED, K_REDL, S);
+	for (int i = 0; i < MI_N; i++) {
+		int y = MENU_LIST_Y + i * MENU_ROW_H + (MENU_ROW_H - PXF_H * 2) / 2;
+		char clipped[48];
+		snprintf(clipped, sizeof(clipped), "%s", label[i]);
+		if (strlen(clipped) > 17) { clipped[14] = '.'; clipped[15] = '.'; clipped[16] = '.'; clipped[17] = 0; }
+		text((MENU_MARGIN + 5) * S, y * S, clipped, 2 * S, i == sel ? K_WHITE : K_DIM, 0);
+	}
+	/* Same footer strip and controller-key caps as the Xenon panel. */
+	menu_rect(0, MENU_FOOT_Y - 6, MENU_PANEL_W, MENU_LOGICAL - MENU_FOOT_Y + 6, K_BLACK, 90, S);
+	menu_rect(0, MENU_FOOT_Y - 6, MENU_PANEL_W, 1, K_REDM, 255, S);
+	menu_button(MENU_MARGIN, MENU_FOOT_Y, "A", S);
+	text((MENU_MARGIN + 15) * S, (MENU_FOOT_Y + 2) * S, "Select", S, K_WHITE, 0);
+	menu_button(MENU_MARGIN + 15 + 6 * PXF_ADV + 10, MENU_FOOT_Y, "B", S);
+	text((MENU_MARGIN + 15 + 6 * PXF_ADV + 25) * S, (MENU_FOOT_Y + 2) * S, "Resume", S, K_WHITE, 0);
 	flip();
 }
 
