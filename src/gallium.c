@@ -864,6 +864,15 @@ static void load_inputmap(void)                       /* "name=code" lines; only
 
 static int bit(const unsigned long *a, int b) { return (a[b / (8 * sizeof(long))] >> (b % (8 * sizeof(long)))) & 1; }
 
+static void read_stick_range(int slot, int fd)       /* left stick min/max; 0/0 = that axis is absent */
+{
+	struct input_absinfo ai;
+	for (int a = 0; a < 2; a++) {
+		amin[slot][a] = 0; amax[slot][a] = 0;
+		if (ioctl(fd, EVIOCGABS(ABS_X + a), &ai) == 0) { amin[slot][a] = ai.minimum; amax[slot][a] = ai.maximum; }
+	}
+}
+
 static void open_pads(void)                           /* the serial-pad bridge if it exists, else every gamepad-like device */
 {
 	for (int i = 0; i < 32 && nev < 16; i++) {
@@ -876,17 +885,15 @@ static void open_pads(void)                           /* the serial-pad bridge i
 		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
 		if (!strcmp(name, "galla-serialpad")) {
 			for (int j = 0; j < nev; j++) close(evfd[j]);
-			nev = 0; evfd[nev++] = fd;
+			nev = 0;
+			read_stick_range(nev, fd);
+			evfd[nev++] = fd;
 			break;
 		}
 		for (int c = BTN_JOYSTICK; c <= KEY_MAX; c++) pad += bit(keys, c);
 		for (int c = KEY_UP; c <= KEY_DOWN; c++) arrows += bit(keys, c);
 		if (pad >= 4 || (arrows && bit(keys, KEY_LEFT) && bit(keys, KEY_RIGHT) && bit(keys, KEY_ENTER))) {
-			struct input_absinfo ai;
-			for (int a = 0; a < 2; a++) {
-				amin[nev][a] = 0; amax[nev][a] = 0;
-				if (ioctl(fd, EVIOCGABS(ABS_X + a), &ai) == 0) { amin[nev][a] = ai.minimum; amax[nev][a] = ai.maximum; }
-			}
+			read_stick_range(nev, fd);
 			evfd[nev++] = fd;
 		} else close(fd);
 	}
