@@ -43,6 +43,29 @@ grep -q "video: SDL renderer" "$out/run4.log" || fail "no-GL run should use the 
 grep -q "90 frames" "$out/run4.log" || fail "no-GL run did not run 90 frames"
 echo "ok: shader without GL ES falls back to the SDL renderer"
 
+# ---- the side menu: galla-gamemenu drives Gallium through stdin commands and an overlay cfg (PNG screens)
+if command -v python3 >/dev/null 2>&1; then
+	mkdir -p "$out/ov"
+	python3 - "$out/ov" <<'PY'
+import sys, zlib, struct
+def png(path, w, h, px):
+    raw = b"".join(b"\x00" + bytes(px) * w for _ in range(h))
+    def ch(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw)) + ch(b"IEND", b""))
+d = sys.argv[1]
+png(d + "/hidden.png", 16, 16, (0, 0, 0, 0))
+png(d + "/blue.png", 16, 16, (0, 0, 255, 255))
+open(d + "/gamemenu.cfg", "w").write('overlays = 2\noverlay0_overlay = "hidden.png"\noverlay1_overlay = "blue.png"\n')
+PY
+	( printf 'OVERLAY_GOTO 1\nPAUSE_TOGGLE\n'; sleep 1; printf 'OVERLAY_GOTO 0\nRESET\nSHADER_NEXT\nVOLUME_UP\nPAUSE_TOGGLE\n'; sleep 1; printf 'QUIT\n' ) |
+		env GALLIUM_FRAMES=100000 GALLIUM_OVERLAY_CFG="$out/ov/gamemenu.cfg" timeout 30 "$gallium" "$out/dummy_libretro.so" "$out/Game.bin" 2>"$out/menu.log" || fail "side-menu commands: exit $? (hang or crash)"
+	grep -q "cannot read" "$out/menu.log" && fail "overlay PNG not read: $(cat "$out/menu.log")"
+	grep -q " frames" "$out/menu.log" || fail "side-menu run did not end normally"
+	echo "ok: side menu commands (pause, overlay, reset, shader, quit) over stdin"
+else
+	echo "skip: side menu (python3 not installed)"
+fi
+
 # ---- the shader path: real pixels, through a software GL ES 2 under Xvfb
 if ! command -v xvfb-run >/dev/null 2>&1; then
 	[ -z "$GALLIUM_REQUIRE_GL" ] || fail "xvfb-run not installed"
@@ -107,4 +130,9 @@ for v in "DUMMY_PITCH=1" "GALLIUM_GL_NOBGRA=1" "DUMMY_FMT=565" "DUMMY_FMT=1555" 
 	[ "$1" -ge 97 ] && [ "$1" -le 101 ] && [ "$2" = 0 ] && [ "$3" = 0 ] || fail "pixel upload ($v): got '$*', expected about '100 0 0'"
 done
 echo "ok: XRGB8888 (BGRA and swizzled), RGB565 and 0RGB1555 frames, padded rows"
+if [ -f "$out/ov/gamemenu.cfg" ]; then
+	printf 'OVERLAY_GOTO 1\n' | glrun overlay GALLIUM_OVERLAY_CFG="$out/ov/gamemenu.cfg" GALLIUM_SHADER=none
+	[ "$(px "$out/overlay.ppm" 320 240)" = "0 0 255" ] && [ "$(px "$out/overlay.ppm" 5 240)" = "0 0 255" ] || fail "overlay not drawn full screen over the game: got '$(px "$out/overlay.ppm" 320 240)'"
+	echo "ok: side-menu overlay drawn over the game"
+fi
 echo "all checks passed"

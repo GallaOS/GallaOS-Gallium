@@ -9,7 +9,7 @@ all: build/gallium
 
 build/gallium: src/gallium.c include/libretro.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Iinclude $(SDL_CFLAGS) -o $@ src/gallium.c $(SDL_LIBS) -ldl -lm -Wl,--gc-sections
+	$(CC) $(CFLAGS) -Iinclude $(SDL_CFLAGS) -o $@ src/gallium.c $(SDL_LIBS) -ldl -lm -lz -Wl,--gc-sections
 
 test: build/gallium
 	sh test/run.sh build/test

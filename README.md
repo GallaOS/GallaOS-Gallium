@@ -15,8 +15,7 @@ audio, evdev for input.
 | Core options | `ROMS:/galla/core-options/<core>.cfg` (`key = "value"`), the file Xenon's Emulators settings write |
 | Quit | **Menu + Select**, SIGTERM, or the core's shutdown request |
 
-Not in Gallium: image overlays (the pause-menu picture; the HUD counters below are supported), save states, cheats, netplay,
-rewind. Hardware-rendered cores that use OpenGL ES 2.0-3.1 run in Gallium itself. Cores that need desktop OpenGL, Vulkan or
+Not in Gallium: save states, cheats, netplay, rewind, and RetroArch's own on-screen menu. The in-game side menu is galla-gamemenu's overlay (see Side menu below); the HUD counters below are supported. Hardware-rendered cores that use OpenGL ES 2.0-3.1 run in Gallium itself. Cores that need desktop OpenGL, Vulkan or
 GLES above 3.1, or a device with no usable GL ES context, and zipped content for cores that want a plain file, make it exit with
 status **3**; `galla-session` then starts the same
 game in RetroArch, so leaving Gallium selected is safe.
@@ -38,13 +37,13 @@ stage picked by `#if defined(VERTEX)` / `#elif defined(FRAGMENT)`, GLSL ES 1.00,
   clash). `none.glsl` is skipped: "None" is built in. The menu name is `// galla-name: ...` from the first lines of the file,
   or the file name made readable (`my-shader.glsl` is "My shader").
 - **Which one runs:** the name in `ROMS:/galla/shader` (what Settings > Customisation > Shader writes; `none` or a missing
-  name means no shader). A tap of **Menu** opens the pause menu, whose **Shader** item cycles None, Smooth, Scanlines and then
+  name means no shader). The side menu's **Shader** item cycles None, Smooth, Scanlines and then
   every shader file, sorted by menu name. The pick lasts for that game.
 - **Parameters:** `#pragma parameter` lines are not read, so a shader runs with its default values (what its `#define`s say
   when `PARAMETER_UNIFORM` is not set).
 - **Failure is not fatal:** a shader that does not compile is logged (`ROMS:/galla/gallium-last.log`) and the game runs
   without it; the menu skips it. With no GL ES 2 context (software or dummy video), or `GALLIUM_GL=0`, Gallium uses the SDL
-  renderer, where the menu offers None, Smooth and Scanlines only.
+  renderer, where the Shader item offers None, Smooth and Scanlines only.
 
 Hardware-rendered cores that ask for OpenGL ES 2.0 to 3.1 (e.g. Dolphin) run in Gallium: the core renders into an FBO that Gallium
 shows through the same shader / menu / HUD path, on the GPU. Cores that need desktop OpenGL, Vulkan or GLES above 3.1, or a
@@ -52,7 +51,7 @@ device without a usable GL ES context, still exit with status 3 and go to RetroA
 
 ## Build / test on a PC
 
-    make          # needs SDL2 dev files (nothing else: the GL ES 2 declarations come with SDL)
+    make          # needs the SDL2 and zlib dev files (the GL ES 2 declarations come with SDL)
     make test     # headless: dummy core, SRAM, core options, hardware-core hand-over; with xvfb-run and Mesa also shaders
 
 `GALLIUM_WINDOW=1` runs in a window (arrows, X/Z = A/B, S/A = X/Y, Q/W = L/R, Enter, Tab = Menu, Right Shift, Esc).
@@ -65,6 +64,14 @@ by the tests).
 
 `include/libretro.h` is from [libretro-common](https://github.com/libretro/libretro-common) (MIT).
 
+
+## Side menu
+
+Gallium has no menu of its own. The in-game side menu (a tap of **Menu**: Resume / Restart / Shader / Quit) is the one GallaOS' `galla-gamemenu` daemon draws for RetroArch: it reads the pad, pauses the game and shows the panel as a full-screen image overlay. Gallium takes part the same way RetroArch does:
+
+- **Commands on stdin.** `galla-session` starts Gallium with the command FIFO (`/run/galla/ra.cmd`) as its stdin. Gallium reads `PAUSE_TOGGLE` (stop or resume running the core; the last frame stays up), `RESET`, `QUIT`, `OVERLAY_GOTO <n>` (show overlay screen n, 0 = none) and `SHADER_NEXT`. Anything else (`MUTE`, `VOLUME_UP`, ...) is ignored: the volume comes from `ROMS:/galla/volume`. When stdin is a terminal or `/dev/null` nothing is read.
+- **The overlay screens.** `gamemenu.cfg` (`GALLIUM_OVERLAY_CFG`, default `/run/galla/gamemenu/gamemenu.cfg`) lists the PNG screens (8-bit RGBA, as galla-gamemenu writes them). The screen being shown is decoded with zlib and alpha-blended over the whole picture, under the HUD, on both the GL ES 2 and the SDL renderer path. No cfg means no overlay.
+- **Menu + Select** still quits straight from Gallium, paused or not.
 
 ## Performance HUD
 

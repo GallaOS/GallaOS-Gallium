@@ -5,11 +5,12 @@
  *
  * Loads the core, runs it with SDL2 video/audio and evdev input (the button map is ROMS:/galla/inputmap, the same
  * file Xenon and RetroArch use), and gives it its saves (SRAM) and options (ROMS:/galla/core-options/<core>.cfg).
- * Menu + Select quits; a tap of Menu opens a small pause menu (Resume / Restart / Shader / Quit). No overlays, no save
- * states: that is the point.
+ * Menu + Select quits. The in-game side menu is galla-gamemenu's: it pauses and drives Gallium through commands on stdin
+ * (PAUSE_TOGGLE, RESET, QUIT, OVERLAY_GOTO <n>, SHADER_NEXT) and Gallium draws its overlay PNGs on top of the game.
+ * No save states: that is the point.
  *
  * Shaders: single-pass RetroArch-style GLSL (.glsl with VERTEX/FRAGMENT stages, as in GallaOS' shaders folders) run through
- * an OpenGL ES 2 video path. The shader named in ROMS:/galla/shader is used at start and the pause menu cycles through all
+ * an OpenGL ES 2 video path. The shader named in ROMS:/galla/shader is used at start and the side menu's Shader item cycles through all
  * of them. Without a GL ES context (or without any shader file) the plain SDL renderer path is used, as before.
  *
  * Exit status: 0 = ended normally, 1 = error, 3 = this core/content cannot run here (a core needing desktop GL, Vulkan or GLES > 3.1,
@@ -40,6 +41,7 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <math.h>
+#include <zlib.h>                                  /* the side-menu overlay's PNGs */
 
 #include <unistd.h>
 #include "libretro.h"
@@ -170,6 +172,7 @@ static struct retro_hw_render_callback hw;        /* a GL ES 2/3 context request
 static int hw_ok, hw_live, hw_flip;               /* accepted / context_reset called / FBO is bottom-left origin */
 static unsigned hw_major = 2, hw_minor;
 static GLuint hw_fbo, hw_rb;
+static int paused, redraw, resumed, grace;         /* paused by the side menu (PAUSE_TOGGLE); redraw: frames still to show while paused */
 static int verbose, avenable = 3;                    /* avenable: bit0 video, bit1 audio (cleared video bit = frameskip) */
 
 /* ------------------------------------------------------------------ the core */
@@ -245,7 +248,7 @@ static void load_user_options(void)     /* key = "value" lines, as galla-ui's co
 
 /* ------------------------------------------------------------------ video */
 /* Two paths. With shader files available and a GL ES 2 context the frame is drawn by our own GL code (use_gl): the game
- * texture goes through the chosen shader, and the pause menu's rectangles are drawn by a flat-colour program. Otherwise
+ * texture goes through the chosen shader, and the HUD's rectangles are drawn by a flat-colour program. Otherwise
  * (no shader files, no GL: software or dummy video) it is the SDL renderer, nearest-neighbour or smooth or scanlines. */
 static SDL_Window *win;
 static SDL_Renderer *ren;
@@ -411,8 +414,10 @@ static const char SRC_FLAT_V[] = "attribute vec2 P;\nattribute vec4 C;\nuniform 
 	"void main() { gl_Position = vec4(P.x / Win.x * 2.0 - 1.0, 1.0 - P.y / Win.y * 2.0, 0.0, 1.0); vC = C; }\n";
 static const char SRC_FLAT_F[] = "precision mediump float;\nvarying vec4 vC;\nvoid main() { gl_FragColor = vC; }\n";
 
+static const char SRC_OV_V[] = "attribute vec2 P;\nattribute vec2 T;\nvarying vec2 vT;\nvoid main() { gl_Position = vec4(P, 0.0, 1.0); vT = T; }\n";
+static const char SRC_OV_F[] = "precision mediump float;\nvarying vec2 vT;\nuniform sampler2D Tex;\nvoid main() { gl_FragColor = texture2D(Tex, vT); }\n";
 static SDL_GLContext glctx;
-static GLuint gltex, flat_prog;
+static GLuint gltex, flat_prog, tex_prog, ov_gltex;   /* tex_prog / ov_gltex: the side-menu overlay's textured quad */
 static GLuint gltex2[2];                              /* soft-core frames alternate between two textures: no stall on a texture the GPU is still reading */
 static int texi, unpack_rl;                           /* texi: which of gltex2 is live; unpack_rl: GL_EXT_unpack_subimage (upload padded rows without a CPU copy) */
 #define GL_UNPACK_ROW_LENGTH_X 0x0CF2
@@ -588,6 +593,12 @@ static int gl_open(int windowed)                      /* a window with a GL ES 2
 	if (!(flat_prog = gl_link(vs, fs, fa, "menu"))) goto fail;
 	flat_win = gGetUniformLocation(flat_prog, "Win");
 	{
+		static const char *const oa[] = { "P", "T", NULL };
+		GLuint ov = gl_stage(GL_VERTEX_SHADER, SRC_OV_V, "overlay"), of = ov ? gl_stage(GL_FRAGMENT_SHADER, SRC_OV_F, "overlay") : 0;
+		if (!ov || !of) { if (ov) gDeleteShader(ov); goto fail; }
+		if (!(tex_prog = gl_link(ov, of, oa, "overlay"))) goto fail;
+	}
+	{
 		const char *ext = (const char *)gGetString(GL_EXTENSIONS);
 		bgra_ext = ext && strstr(ext, "GL_EXT_texture_format_BGRA8888") && !getenv("GALLIUM_GL_NOBGRA");
 		unpack_rl = ext && strstr(ext, "GL_EXT_unpack_subimage") != NULL;
@@ -607,6 +618,8 @@ static void gl_close(void)
 	if (!glctx) return;
 	for (int i = 0; i < nsh; i++) if (i != 1 && sh[i].state > 0) gDeleteProgram(sh[i].gp.prog);
 	if (flat_prog) gDeleteProgram(flat_prog);
+	if (tex_prog) gDeleteProgram(tex_prog);
+	if (ov_gltex) gDeleteTextures(1, &ov_gltex);
 	if (gltex2[0]) gDeleteTextures(2, gltex2); else if (gltex) gDeleteTextures(1, &gltex);
 	gltex = 0; gltex2[0] = gltex2[1] = 0;
 	SDL_GL_DeleteContext(glctx); glctx = NULL;
@@ -852,11 +865,13 @@ static void flip(void)                                 /* show what was drawn (a
 }
 
 static void draw_hud(void);
+static void draw_overlay(void);
 
 static void present(void)
 {
 	if (!fw || !fh || !(use_gl ? gltex != 0 : tex != NULL)) return;
 	draw_game();
+	draw_overlay();                                   /* the side menu, over the game */
 	draw_hud();
 	flip();
 }
@@ -970,9 +985,7 @@ static int kmap[B_N] = { 544, 545, 546, 547, 305, 304, 307, 308, 310, 311, 312, 
 static int evfd[16], nev, amin[16][2], amax[16][2];
 static unsigned char held[768];
 static int hatx, haty, stick[2];
-static unsigned padmask, pm;
-static int menu_prev, menu_chord;
-static volatile int menu_req;                         /* set by a tap of Menu (press and release with nothing else pressed between) */
+static unsigned padmask;
 
 static void load_inputmap(void)                       /* "name=code" lines; only a complete map counts, like the launcher */
 {
@@ -1052,7 +1065,7 @@ static void input_poll_cb(void)
 	const Uint8 *k;
 	while (SDL_PollEvent(&ev)) {
 		if (ev.type == SDL_QUIT || (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE)) quit = 1;
-		else if (ev.type == SDL_WINDOWEVENT) layout_dirty = 1;
+		else if (ev.type == SDL_WINDOWEVENT) { layout_dirty = 1; redraw = 3; }
 	}
 	poll_pads();
 	for (int b = 0; b < B_N; b++)
@@ -1073,12 +1086,8 @@ static void input_poll_cb(void)
 	if (k[SDL_SCANCODE_RETURN]) m |= 1u << RETRO_DEVICE_ID_JOYPAD_START;
 	if (k[SDL_SCANCODE_RSHIFT]) m |= 1u << RETRO_DEVICE_ID_JOYPAD_SELECT;
 	padmask = m;
-	{
+	{                                                 /* the side menu itself is galla-gamemenu's (it reads the pad too): Gallium only keeps Menu + Select = quit */
 		int mh = (kmap[B_MNU] >= 0 && kmap[B_MNU] < (int)sizeof(held) && held[kmap[B_MNU]]) || k[SDL_SCANCODE_TAB];
-		if (mh && !menu_prev) menu_chord = 0;
-		if (mh && (m & ~pm)) menu_chord = 1;          /* Menu + another button is a chord: Menu+Select quits, no menu */
-		if (!mh && menu_prev && !menu_chord) menu_req = 1;
-		menu_prev = mh; pm = m;
 		if (mh && (m & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT))) quit = 1;
 	}
 }
@@ -1438,9 +1447,7 @@ static void draw_hud(void)
 		text(12, y, row[i], 2, i == 0 && bold[i] ? (Rgb){ 255, 244, 244 } : (Rgb){ 216, 168, 172 }, bold[i]);
 }
 
-enum { MI_RESUME, MI_RESTART, MI_SHADER, MI_QUIT, MI_N };
-
-static void shader_next(void)                         /* the menu's Shader item: next entry that works (None always does) */
+static void shader_next(void)                         /* SHADER_NEXT: the next entry that works (None always does) */
 {
 	for (int i = shader, tries = 0; tries < nsh; tries++) {
 		i = (i + 1) % nsh;
@@ -1449,151 +1456,183 @@ static void shader_next(void)                         /* the menu's Shader item:
 	apply_scale();
 }
 
+/* ------------------------------------------------------------------ side menu
+ * The in-game side menu is galla-gamemenu's, the same one RetroArch gets: that daemon reads the pad, pauses the game and
+ * shows the panel as an image overlay, all through RetroArch's stdin command FIFO (/run/galla/ra.cmd). Gallium speaks the
+ * same few commands on its stdin (galla-session starts it with the FIFO as stdin) and draws the same overlay images:
+ *   PAUSE_TOGGLE        stop / resume running the core (the last frame stays on screen)
+ *   RESET               reset the game
+ *   QUIT                leave (galla-session goes back to the launcher)
+ *   OVERLAY_GOTO <n>    show overlay screen n of the cfg (0 = nothing)
+ *   SHADER_NEXT         next shader
+ * Any other command (MUTE, VOLUME_UP, ... from galla-volkeys) is ignored: the volume comes from ROMS:/galla/volume.
+ * The overlay is the PNG set listed in gamemenu.cfg (GALLIUM_OVERLAY_CFG, default /run/galla/gamemenu/gamemenu.cfg), full
+ * screen, 8-bit RGBA, alpha-blended over the game and under the HUD. No cfg = no overlay and the commands do nothing visible. */
+static char ov_dir[320], ov_name[96][48];
+static int ov_n, ov_screen, ov_loaded = -1, ov_w, ov_h, cmd_on;
+static SDL_Texture *ov_sdltex;
 
-#define MENU_LOGICAL 240
-#define MENU_PANEL_W 132
-#define MENU_MARGIN 8
-#define MENU_ROW_H 24
-#define MENU_LIST_Y 40
-#define MENU_FOOT_Y (MENU_LOGICAL - MENU_MARGIN - 11)
-
-static void menu_rect(int x, int y, int w, int h, Rgb c, int a, int S)
+static void ov_cfg(void)                              /* "overlays = N" and "overlayI_overlay = \"file.png\"" lines */
 {
-	fillr(x * S, y * S, w * S, h * S, c, a);
-}
-static void menu_text_center(int x, int y, const char *str, int S, Rgb c, int bold)
-{
-	int width = (int)strlen(str) * (PXF_ADV + (bold ? 1 : 0)) * S - (str[0] ? S : 0);
-	text(x * S - width / 2, y * S, str, S, c, bold);
-}
-static void menu_pbox(int x, int y, int w, int h, Rgb fill, Rgb border, int S)
-{
-	menu_rect(x + 1, y, w - 2, h, border, 255, S);
-	menu_rect(x, y + 1, w, h - 2, border, 255, S);
-	menu_rect(x + 1, y + 1, w - 2, h - 2, fill, 255, S);
-}
-static void menu_backdrop(int S)
-{
-	static const Rgb ramp[6] = {
-		{ 6, 0, 2 }, { 24, 2, 7 }, { 46, 4, 12 },
-		{ 76, 8, 18 }, { 112, 12, 26 }, { 150, 18, 34 }
-	};
-	static const int bayer[4][4] = {
-		{ 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 }
-	};
-	unsigned seed = 0x2545F491u;
-	for (int y = 0; y < MENU_LOGICAL; y++) for (int x = 0; x < MENU_PANEL_W; x++) {
-		float f = 1.f - (x * .85f + y) / (MENU_LOGICAL * .85f + MENU_LOGICAL) * 1.55f;
-		float v = clampf(f, 0.f, 1.f) * 5.f;
-		int lv = (int)v;
-		if (lv < 5 && (v - lv) * 16.f > bayer[y & 3][x & 3] + .5f) lv++;
-		if ((x % 4) == 0 && (y % 4) == 0)
-			menu_rect(x, y, 4, 4, tint(ramp[lv]), 246, S);
+	const char *path = getenv("GALLIUM_OVERLAY_CFG");
+	char line[256], *sl;
+	FILE *f;
+	if (!path || !*path) path = "/run/galla/gamemenu/gamemenu.cfg";
+	if (!(f = fopen(path, "r"))) return;
+	snprintf(ov_dir, sizeof(ov_dir), "%s", path);
+	sl = strrchr(ov_dir, '/'); if (sl) sl[1] = 0; else ov_dir[0] = 0;
+	while (fgets(line, sizeof(line), f)) {
+		int n, i; char name[48];
+		if (sscanf(line, "overlays = %d", &n) == 1) ov_n = n > 96 ? 96 : n;
+		else if (sscanf(line, "overlay%d_overlay = \"%47[^\"]\"", &i, name) == 2 && i >= 0 && i < 96) snprintf(ov_name[i], sizeof(ov_name[i]), "%s", name);
 	}
-	for (int i = 0; i < 22; i++) {
-		int x, y, sz;
-		seed = seed * 1664525u + 1013904223u; x = (seed >> 8) % MENU_PANEL_W;
-		seed = seed * 1664525u + 1013904223u; y = (seed >> 8) % MENU_LOGICAL;
-		seed = seed * 1664525u + 1013904223u; sz = 1 + ((seed >> 8) % 5 == 0);
-		if (x < MENU_PANEL_W - 4)
-			menu_rect(x, y, sz, sz, i & 1 ? K_REDL : K_RED, sz > 1 ? 110 : 80, S);
-	}
-}
-static void menu_button(int x, int y, const char *g, int S)
-{
-	menu_rect(x + 1, y, 9, 11, K_WHITE, 255, S);
-	menu_rect(x, y + 1, 11, 9, K_WHITE, 255, S);
-	menu_rect(x + 1, y + 9, 9, 2, K_DIM, 255, S);
-	text((x + 3) * S, (y + 2) * S, g, S, K_REDM, 0);
-}
-static void draw_menu(int sel)
-{
-	int ow, oh, S;
-	char label[MI_N][48], game_title[48];
-	out_size(&ow, &oh);
-	S = oh / MENU_LOGICAL > 0 ? oh / MENU_LOGICAL : 1;
-	snprintf(label[MI_RESUME], sizeof(label[MI_RESUME]), "Resume");
-	snprintf(label[MI_RESTART], sizeof(label[MI_RESTART]), "Restart");
-	snprintf(label[MI_SHADER], sizeof(label[MI_SHADER]), "Shader: %.30s", sh[shader].disp);
-	snprintf(label[MI_QUIT], sizeof(label[MI_QUIT]), "Quit");
-	snprintf(game_title, sizeof(game_title), "%.40s", rombase);
-
-	if (!use_gl) {
-		SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-		SDL_RenderClear(ren);
-	}
-	draw_game();
-	/* Match the Xenon / RetroArch panel: dimmed game, 132px left rail, dithered theme gradient,
-	 * ember flecks, one-pixel accent edge and the same 240x240 logical layout. */
-	menu_rect(0, 0, MENU_LOGICAL, MENU_LOGICAL, K_BLACK, 110, S);
-	menu_rect(MENU_PANEL_W, 0, 3, MENU_LOGICAL, K_BLACK, 120, S);
-	menu_backdrop(S);
-	menu_rect(MENU_PANEL_W - 2, 0, 1, MENU_LOGICAL, K_REDM, 255, S);
-	menu_rect(MENU_PANEL_W - 1, 0, 1, MENU_LOGICAL, K_BLACK, 255, S);
-
-	menu_text_center(MENU_PANEL_W / 2, 3, "Paused", S, K_WHITE, 1);
-	menu_rect(0, 19, MENU_PANEL_W, 1, K_REDM, 255, S);
-	menu_rect(0, 20, MENU_PANEL_W, 1, K_BLACK, 255, S);
-	/* Title line uses the same small, centered subtitle treatment as the generated RetroArch overlay. */
-	if (game_title[0]) menu_text_center(MENU_PANEL_W / 2, 27, game_title, S, K_DIM, 0);
-
-	for (int i = 0; i < MI_N; i++) {
-		int y = MENU_LIST_Y + i * MENU_ROW_H;
-		if (i != sel && (i & 1)) menu_rect(MENU_MARGIN, y, MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_REDM, 120, S);
-	}
-	menu_rect(MENU_MARGIN + 2, MENU_LIST_Y + sel * MENU_ROW_H + 2,
-	          MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_BLACK, 110, S);
-	menu_pbox(MENU_MARGIN, MENU_LIST_Y + sel * MENU_ROW_H,
-	          MENU_PANEL_W - 2 * MENU_MARGIN, MENU_ROW_H - 1, K_RED, K_REDL, S);
-	for (int i = 0; i < MI_N; i++) {
-		int y = MENU_LIST_Y + i * MENU_ROW_H + (MENU_ROW_H - PXF_H * 2) / 2;
-		char clipped[48];
-		snprintf(clipped, sizeof(clipped), "%s", label[i]);
-		if (strlen(clipped) > 17) { clipped[14] = '.'; clipped[15] = '.'; clipped[16] = '.'; clipped[17] = 0; }
-		text((MENU_MARGIN + 5) * S, y * S, clipped, 2 * S, i == sel ? K_WHITE : K_DIM, 0);
-	}
-	/* Same footer strip and controller-key caps as the Xenon panel. */
-	menu_rect(0, MENU_FOOT_Y - 6, MENU_PANEL_W, MENU_LOGICAL - MENU_FOOT_Y + 6, K_BLACK, 90, S);
-	menu_rect(0, MENU_FOOT_Y - 6, MENU_PANEL_W, 1, K_REDM, 255, S);
-	menu_button(MENU_MARGIN, MENU_FOOT_Y, "A", S);
-	text((MENU_MARGIN + 15) * S, (MENU_FOOT_Y + 2) * S, "Select", S, K_WHITE, 0);
-	menu_button(MENU_MARGIN + 15 + 6 * PXF_ADV + 10, MENU_FOOT_Y, "B", S);
-	text((MENU_MARGIN + 15 + 6 * PXF_ADV + 25) * S, (MENU_FOOT_Y + 2) * S, "Resume", S, K_WHITE, 0);
-	flip();
+	fclose(f);
 }
 
-static void menu_run(void)                            /* modal: returns when the game should carry on (or quit is set) */
+static unsigned be32(const unsigned char *p) { return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3]; }
+
+static unsigned char *png_load(const char *path, int *pw, int *ph)   /* 8-bit RGBA, no interlace: what galla-gamemenu writes */
 {
-	const unsigned UP = 1u << RETRO_DEVICE_ID_JOYPAD_UP, DN = 1u << RETRO_DEVICE_ID_JOYPAD_DOWN,
-		A = (1u << RETRO_DEVICE_ID_JOYPAD_A) | (1u << RETRO_DEVICE_ID_JOYPAD_START), B = 1u << RETRO_DEVICE_ID_JOYPAD_B;
-	unsigned last = padmask;                          /* buttons already held when it opened do nothing until released and pressed again */
-	int sel = MI_RESUME, armed = 0, done = 0;
-	palette();
-	sram_save(0);                                     /* a good moment to flush the save */
-	if (adev) SDL_ClearQueuedAudio(adev);
-	an = 0; menu_req = 0;
-	while (!quit && !done) {
-		unsigned m, press, rel;
-		draw_menu(sel);
-		SDL_Delay(16);
-		input_poll_cb();
-		m = padmask; press = m & ~last; rel = last & ~m; last = m;
-		if (menu_req) { menu_req = 0; break; }         /* Menu again */
-		if ((press & UP) && sel > 0) sel--;
-		if ((press & DN) && sel < MI_N - 1) sel++;
-		if (press & A) armed = 1; else if (press & B) armed = 2;
-		if (armed == 1 && (rel & A)) {
-			armed = 0;
-			switch (sel) {
-			case MI_RESTART: c_reset(); done = 1; break;
-			case MI_SHADER: shader_next(); break;
-			case MI_QUIT: quit = 1; break;
-			default: done = 1;
+	FILE *f = fopen(path, "rb");
+	unsigned char *file = NULL, *idat = NULL, *raw = NULL, *out = NULL;
+	long fn = 0;
+	size_t idn = 0, pos = 8, stride, rawn;
+	unsigned w = 0, h = 0;
+	int ok = 0;
+	uLongf rl;
+	if (!f) return NULL;
+	fseek(f, 0, SEEK_END); fn = ftell(f); fseek(f, 0, SEEK_SET);
+	if (fn < 33 || fn > (32L << 20) || !(file = malloc((size_t)fn)) || fread(file, 1, (size_t)fn, f) != (size_t)fn) { fclose(f); free(file); return NULL; }
+	fclose(f);
+	if (memcmp(file, "\x89PNG\r\n\x1a\n", 8) || !(idat = malloc((size_t)fn))) goto out;
+	while (pos + 12 <= (size_t)fn) {
+		unsigned len = be32(file + pos);
+		const unsigned char *d = file + pos + 8;
+		if (len > (size_t)fn - pos - 12) goto out;
+		if (!memcmp(file + pos + 4, "IHDR", 4) && len >= 13) {
+			w = be32(d); h = be32(d + 4);
+			if (d[8] != 8 || d[9] != 6 || d[12] != 0) goto out;      /* depth 8, RGBA, not interlaced */
+		} else if (!memcmp(file + pos + 4, "IDAT", 4)) { memcpy(idat + idn, d, len); idn += len; }
+		else if (!memcmp(file + pos + 4, "IEND", 4)) break;
+		pos += 12 + (size_t)len;
+	}
+	if (!w || !h || w > 4096 || h > 4096) goto out;
+	stride = (size_t)w * 4; rawn = (size_t)h * (stride + 1);
+	if (!(raw = malloc(rawn)) || !(out = malloc((size_t)h * stride))) goto out;
+	rl = (uLongf)rawn;
+	if (uncompress(raw, &rl, idat, (uLong)idn) != Z_OK || rl != rawn) goto out;
+	for (unsigned y = 0; y < h; y++) {                /* undo the per-row filters */
+		unsigned char *o = out + y * stride;
+		const unsigned char *r = raw + y * (stride + 1) + 1, *up = y ? o - stride : NULL;
+		int ft = raw[y * (stride + 1)];
+		for (size_t x = 0; x < stride; x++) {
+			int a = x >= 4 ? o[x - 4] : 0, b = up ? up[x] : 0, c = (up && x >= 4) ? up[x - 4] : 0, v = r[x];
+			switch (ft) {
+			case 0: break;
+			case 1: v += a; break;
+			case 2: v += b; break;
+			case 3: v += (a + b) / 2; break;
+			case 4: { int pa = abs(b - c), pb = abs(a - c), pc = abs(a + b - 2 * c); v += (pa <= pb && pa <= pc) ? a : pb <= pc ? b : c; break; }
+			default: goto out;
 			}
-		} else if (armed == 2 && (rel & B)) done = 1;
+			o[x] = (unsigned char)v;
+		}
 	}
-	layout_dirty = 1;                                 /* repaint the black bars under where the panel was */
+	ok = 1;
+out:
+	free(file); free(idat); free(raw);
+	if (!ok) { free(out); return NULL; }
+	*pw = (int)w; *ph = (int)h;
+	return out;
+}
+
+static void ov_set(int idx)                           /* OVERLAY_GOTO */
+{
+	char path[400];
+	unsigned char *px;
+	int w, h;
+	if (idx < 0 || idx >= ov_n) idx = 0;
+	if (idx == ov_screen) return;
+	ov_screen = idx; redraw = 3;
+	if (idx == 0 || idx == ov_loaded || !ov_name[idx][0]) return;
+	snprintf(path, sizeof(path), "%s%s", ov_dir, ov_name[idx]);
+	if (!(px = png_load(path, &w, &h))) { ov_loaded = -1; fprintf(stderr, "gallium: overlay %s: cannot read\n", path); return; }
+	if (use_gl) {
+		if (!ov_gltex) gGenTextures(1, &ov_gltex);
+		gBindTexture(GL_TEXTURE_2D, ov_gltex);
+		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		gTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		ov_loaded = idx;
+	} else {
+		if (ov_sdltex) SDL_DestroyTexture(ov_sdltex);
+		if ((ov_sdltex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h))) {
+			SDL_UpdateTexture(ov_sdltex, NULL, px, w * 4);
+			SDL_SetTextureBlendMode(ov_sdltex, SDL_BLENDMODE_BLEND);
+			ov_loaded = idx;
+		} else ov_loaded = -1;
+	}
+	ov_w = w; ov_h = h;
+	free(px);
+}
+
+static void draw_overlay(void)
+{
+	if (ov_screen <= 0 || ov_loaded != ov_screen) return;
+	if (use_gl) {
+		static const float va[16] = { -1, 1, 0, 0,   1, 1, 1, 0,   -1, -1, 0, 1,   1, -1, 1, 1 };
+		gViewport(0, 0, gl_ow, gl_oh);
+		gEnable(GL_BLEND); gBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		gUseProgram(tex_prog);
+		gActiveTexture(GL_TEXTURE0); gBindTexture(GL_TEXTURE_2D, ov_gltex);
+		gEnableVertexAttribArray(0); gEnableVertexAttribArray(1);
+		gVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), va);
+		gVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), va + 2);
+		gDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		gDisableVertexAttribArray(0); gDisableVertexAttribArray(1);
+		gDisable(GL_BLEND);
+	} else if (ov_sdltex) SDL_RenderCopy(ren, ov_sdltex, NULL, NULL);
+}
+
+static void set_pause(int want)
+{
+	if (want == paused) return;
+	paused = want;
+	if (paused) { if (adev) SDL_ClearQueuedAudio(adev); redraw = 3; }
+	else { resumed = 1; redraw = 3; }
+}
+
+static void cmd_run(const char *c)
+{
+	if (!strcmp(c, "QUIT")) quit = 1;
+	else if (!strcmp(c, "PAUSE_TOGGLE")) set_pause(!paused);
+	else if (!strcmp(c, "RESET")) c_reset();
+	else if (!strncmp(c, "OVERLAY_GOTO ", 13)) ov_set(atoi(c + 13));
+	else if (!strcmp(c, "SHADER_NEXT")) { shader_next(); redraw = 3; }
+	else if (verbose) fprintf(stderr, "gallium: ignoring command '%s'\n", c);
+}
+
+static void cmd_init(void)                            /* stdin is the command FIFO when galla-session starts us; a terminal or /dev/null just does nothing */
+{
+	if (isatty(0)) return;
+	if (fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK) == 0) cmd_on = 1;
+}
+
+static void cmd_poll(void)                            /* once per loop: the daemon waits for the FIFO to drain before its next command */
+{
+	static char buf[128];
+	static size_t n;
+	char in[128];
+	ssize_t r;
+	if (!cmd_on) return;
+	while ((r = read(0, in, sizeof(in))) > 0)
+		for (ssize_t i = 0; i < r; i++) {
+			if (in[i] == '\n' || in[i] == '\r') { buf[n] = 0; if (n) cmd_run(buf); n = 0; }
+			else if (n < sizeof(buf) - 1) buf[n++] = in[i];
+		}
+	if (r == 0) cmd_on = 0;                           /* writer closed (a pipe in the tests) */
 }
 
 /* ------------------------------------------------------------------ main */
@@ -1692,6 +1731,7 @@ int main(int argc, char **argv)
 	}
 	if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) open_audio();
 	open_pads();
+	ov_cfg(); cmd_init();
 	sram_load();
 	fprintf(stderr, "gallium: %s, %ux%u @ %.2f fps, %d Hz, %d pad(s), video: %s, shader: %s\n", coreid, geom.base_width, geom.base_height,
 		av.timing.fps, arate, nev, use_gl ? (hw_ok ? "GL ES (hardware core)" : "GL ES 2") : "SDL renderer", sh[shader].disp);
@@ -1702,7 +1742,15 @@ int main(int argc, char **argv)
 	hud_init();
 	while (!quit) {
 		int behind = 0;
-		if (menu_req) { menu_run(); next = 0; skips = 0; avenable = 3; continue; }
+		cmd_poll();
+		if (quit) break;
+		if (paused) {                                 /* side menu up: the core does not run, the last frame stays under the overlay */
+			input_poll_cb();                          /* window events, SIGTERM, Menu + Select */
+			if (redraw > 0) { present(); redraw--; }
+			SDL_Delay(16);
+			continue;
+		}
+		if (resumed) { resumed = 0; next = 0; skips = 0; avenable = 3; grace = 3; }
 		dump_now = use_gl && dumppath && maxframes && frame + 1 >= maxframes;
 		c_run();
 		audio_flush();
@@ -1735,6 +1783,7 @@ int main(int argc, char **argv)
 				if (ms) SDL_Delay(ms);
 			} else behind = frame > 30 && now > next + step / 2;
 		}
+		if (grace) { grace--; behind = 0; }            /* the audio queue is empty after a pause: not a slow core */
 		if (behind && skips < 2) { avenable = 2; skips++; hud_skipped++; }   /* let the core skip rendering; never more than 2 in a row */
 		else { avenable = 3; skips = 0; }
 	}
@@ -1747,6 +1796,7 @@ out:
 	c_deinit();
 	if (adev) SDL_CloseAudioDevice(adev);
 	if (tex) SDL_DestroyTexture(tex);
+	if (ov_sdltex) SDL_DestroyTexture(ov_sdltex);
 	if (use_gl) gl_close();
 	if (ren) SDL_DestroyRenderer(ren);
 	if (win) SDL_DestroyWindow(win);
