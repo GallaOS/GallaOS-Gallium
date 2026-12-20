@@ -1,6 +1,6 @@
 # Gallium Loader: native build for a PC / the device. The image build compiles src/gallium.c itself (see GallaOS' gallium.mk).
 CC      ?= cc
-CFLAGS  ?= -O2 -Wall -Wextra -ffunction-sections -fdata-sections
+CFLAGS  ?= -O3 -Wall -Wextra -ffunction-sections -fdata-sections
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null || sdl2-config --cflags 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs 2>/dev/null)
 PREFIX  ?= /usr

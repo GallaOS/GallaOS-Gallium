@@ -413,6 +413,9 @@ static const char SRC_FLAT_F[] = "precision mediump float;\nvarying vec4 vC;\nvo
 
 static SDL_GLContext glctx;
 static GLuint gltex, flat_prog;
+static GLuint gltex2[2];                              /* soft-core frames alternate between two textures: no stall on a texture the GPU is still reading */
+static int texi, unpack_rl;                           /* texi: which of gltex2 is live; unpack_rl: GL_EXT_unpack_subimage (upload padded rows without a CPU copy) */
+#define GL_UNPACK_ROW_LENGTH_X 0x0CF2
 static GLint flat_win;
 static int bgra_ext, gl_ow, gl_oh;
 static unsigned char *stage;
@@ -547,13 +550,20 @@ static int gl_build(int i)                            /* compile and link entry 
 	return 1;
 }
 
+static void gl_filter_one(GLuint t, GLint f)
+{
+	if (!t) return;
+	gBindTexture(GL_TEXTURE_2D, t);
+	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+}
+
 static void gl_filter(void)                           /* "Smooth" = linear sampling of the same texture, every shader file gets nearest */
 {
 	GLint f = shader == 1 ? GL_LINEAR : GL_NEAREST;
 	if (!gltex) return;
-	gBindTexture(GL_TEXTURE_2D, gltex);
-	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
-	gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+	gl_filter_one(gltex, f);
+	for (int i = 0; i < 2; i++) if (gltex2[i] != gltex) gl_filter_one(gltex2[i], f);
 }
 
 static int gl_open(int windowed)                      /* a window with a GL ES 2 context and the built-in programs; 0 = use SDL's renderer */
@@ -580,6 +590,7 @@ static int gl_open(int windowed)                      /* a window with a GL ES 2
 	{
 		const char *ext = (const char *)gGetString(GL_EXTENSIONS);
 		bgra_ext = ext && strstr(ext, "GL_EXT_texture_format_BGRA8888") && !getenv("GALLIUM_GL_NOBGRA");
+		unpack_rl = ext && strstr(ext, "GL_EXT_unpack_subimage") != NULL;
 	}
 	gPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	return 1;
@@ -596,7 +607,8 @@ static void gl_close(void)
 	if (!glctx) return;
 	for (int i = 0; i < nsh; i++) if (i != 1 && sh[i].state > 0) gDeleteProgram(sh[i].gp.prog);
 	if (flat_prog) gDeleteProgram(flat_prog);
-	if (gltex) gDeleteTextures(1, &gltex);
+	if (gltex2[0]) gDeleteTextures(2, gltex2); else if (gltex) gDeleteTextures(1, &gltex);
+	gltex = 0; gltex2[0] = gltex2[1] = 0;
 	SDL_GL_DeleteContext(glctx); glctx = NULL;
 }
 
@@ -671,42 +683,56 @@ static void gl_frame(const void *data, unsigned w, unsigned h, size_t pitch)   /
 {
 	const unsigned char *src = data;
 	GLenum fmt, type, ifmt;
-	size_t bpp = pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2, row = (size_t)w * bpp;
+	int is8888 = pixfmt == RETRO_PIXEL_FORMAT_XRGB8888, is1555 = pixfmt == RETRO_PIXEL_FORMAT_0RGB1555;
+	size_t bpp = is8888 ? 4 : 2, row = (size_t)w * bpp;
 	const void *up = data;
-	int convert = pixfmt == RETRO_PIXEL_FORMAT_0RGB1555 || (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 && !bgra_ext);
-	if (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) { fmt = ifmt = bgra_ext ? GL_BGRA_EXT : GL_RGBA; type = GL_UNSIGNED_BYTE; }
-	else { fmt = ifmt = GL_RGB; type = GL_UNSIGNED_SHORT_5_6_5; }        /* 0RGB1555 is widened to 565 below */
-	if (!gltex || tex_w < (int)w || tex_h < (int)h) {
-		if (gltex) gDeleteTextures(1, &gltex);
+	int swizzle = is8888 && !bgra_ext, convert = is1555 || swizzle;
+	int use_rl = !convert && pitch != row && unpack_rl && pitch % bpp == 0;     /* let the GPU skip the row padding */
+	if (is8888) { fmt = ifmt = bgra_ext ? GL_BGRA_EXT : GL_RGBA; type = GL_UNSIGNED_BYTE; }
+	else if (is1555) { fmt = ifmt = GL_RGBA; type = GL_UNSIGNED_SHORT_5_5_5_1; }   /* 0RGB1555 is one shift and an alpha bit away from RGBA5551 */
+	else { fmt = ifmt = GL_RGB; type = GL_UNSIGNED_SHORT_5_6_5; }
+	if (!gltex2[0] || tex_w < (int)w || tex_h < (int)h) {
+		for (int i = 0; i < 2; i++) if (gltex2[i]) gDeleteTextures(1, &gltex2[i]);
+		if (gltex && !gltex2[0]) gDeleteTextures(1, &gltex);
 		tex_w = (int)(w > geom.max_width ? w : geom.max_width);
 		tex_h = (int)(h > geom.max_height ? h : geom.max_height);
-		gGenTextures(1, &gltex);
-		gBindTexture(GL_TEXTURE_2D, gltex);
-		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		gTexImage2D(GL_TEXTURE_2D, 0, (GLint)ifmt, tex_w, tex_h, 0, fmt, type, NULL);
+		for (int i = 0; i < 2; i++) {
+			gGenTextures(1, &gltex2[i]);
+			gBindTexture(GL_TEXTURE_2D, gltex2[i]);
+			gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+			gTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+			gTexImage2D(GL_TEXTURE_2D, 0, (GLint)ifmt, tex_w, tex_h, 0, fmt, type, NULL);
+		}
+		gltex = gltex2[0]; texi = 0;
 		gl_filter(); layout_dirty = 1;
 	}
-	if (convert || pitch != row) {                    /* a tightly packed copy: GL ES 2 has no row-length setting */
+	if (convert || (pitch != row && !use_rl)) {       /* a tightly packed copy */
 		size_t need = row * h;
 		if (stage_n < need) { unsigned char *nb = realloc(stage, need); if (!nb) return; stage = nb; stage_n = need; }
 		for (unsigned y = 0; y < h; y++, src += pitch) {
 			unsigned char *o = stage + y * row;
-			if (pixfmt == RETRO_PIXEL_FORMAT_0RGB1555)
+			if (is1555) {                             /* two pixels per 32-bit op */
+				unsigned x = 0;
+				for (; x + 2 <= w; x += 2) {
+					uint32_t v; memcpy(&v, src + x * 2, 4);
+					v = ((v & 0x7fff7fffu) << 1) | 0x00010001u; memcpy(o + x * 2, &v, 4);
+				}
+				if (x < w) { uint16_t v; memcpy(&v, src + x * 2, 2); v = (uint16_t)(((v & 0x7fffu) << 1) | 1u); memcpy(o + x * 2, &v, 2); }
+			} else if (swizzle) {                     /* B G R X in memory -> R G B A, one 32-bit op per pixel (the compiler vectorizes it) */
 				for (unsigned x = 0; x < w; x++) {
-					unsigned v = ((const uint16_t *)src)[x], g5 = (v >> 5) & 31;
-					((uint16_t *)o)[x] = (uint16_t)(((v & 0x7c00) << 1) | (((g5 << 1) | (g5 >> 4)) << 5) | (v & 31));
+					uint32_t v; memcpy(&v, src + (size_t)x * 4, 4);
+					v = 0xff000000u | ((v & 0xffu) << 16) | (v & 0xff00u) | ((v >> 16) & 0xffu);
+					memcpy(o + (size_t)x * 4, &v, 4);
 				}
-			else if (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888 && !bgra_ext)
-				for (unsigned x = 0; x < w; x++) {        /* B G R X in memory -> R G B A */
-					o[x * 4] = src[x * 4 + 2]; o[x * 4 + 1] = src[x * 4 + 1]; o[x * 4 + 2] = src[x * 4]; o[x * 4 + 3] = 255;
-				}
-			else memcpy(o, src, row);
+			} else memcpy(o, src, row);
 		}
 		up = stage;
 	}
+	texi ^= 1; gltex = gltex2[texi];                  /* write to the texture the GPU is not reading */
 	gBindTexture(GL_TEXTURE_2D, gltex);
+	if (use_rl) gPixelStorei(GL_UNPACK_ROW_LENGTH_X, (GLint)(pitch / bpp));
 	gTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, fmt, type, up);
+	if (use_rl) gPixelStorei(GL_UNPACK_ROW_LENGTH_X, 0);
 }
 
 typedef struct { float x, y; Uint8 r, g, b, a; } RV;  /* the menu's rectangles are batched: two triangles each */
@@ -879,7 +905,8 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 			fw = w; fh = h;
 		}
 	}
-	present();                                        /* data == NULL: the core repeats the last frame */
+	if (!data) return;                                /* data == NULL: the core repeats the last frame; skip the redraw and the swap */
+	present();
 }
 
 /* ------------------------------------------------------------------ audio */
